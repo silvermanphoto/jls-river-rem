@@ -43,6 +43,10 @@ what the code can't tell you: locked decisions, invariants, gotchas, and git rul
 - **Verification loop:** after each change, load the plugin in QGIS 3.40, click the button over a
   real river (e.g. Snake River near Grand Teton), and confirm a styled REM appears — capture
   evidence, don't just assert success.
+- **Open review findings:** see `river_rem code review v1.md` (2026-07 adversarial review,
+  verdict FIX-FIRST) — H1 unbounded memory near the 1 m area cap, M1 API key can leak through
+  unredacted server-error text, M2 Processing/GRASS run off the main thread. Close these before
+  large-extent or shared use; the doc's "Do not regress" list is binding when touching that code.
 
 ## Sources
 
@@ -127,3 +131,6 @@ Rules:
 5. Don't commit files that would push the repo past GitHub's size limits — the
    DEM/REM rasters are regenerable and gitignored; the code rebuilds everything.
 6. Downloaded rasters are excluded by design; there are no databases here.
+7. Stage files explicitly (`git add <file>`), not `git add -A` — unrelated personal files
+   drift into this folder (a retirement-planning report landed here 2026-07-11 and was
+   caught before commit on 2026-07-30). The repo is public; check `git status` strays first.
