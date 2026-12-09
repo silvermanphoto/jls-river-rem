@@ -23,6 +23,7 @@ automatically if present.
 
 Public API (keep signatures stable — other modules call these):
     utm_epsg_for(lon, lat) -> int
+    warp_to_utm(src_path, dst_path, epsg) -> str
     make_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None) -> dict
         returns {"rem_tif": str, "viz_tif": str|None, "engine": str}
 
@@ -63,6 +64,48 @@ def utm_epsg_for(lon, lat):
         zone = 60
     base = 32600 if float(lat) >= 0.0 else 32700
     return base + zone
+
+
+# --------------------------------------------------------------------------- #
+# DEM -> UTM reprojection (in-process GDAL, safe off the main thread)
+# --------------------------------------------------------------------------- #
+def utm_warp_args(epsg):
+    """The gdalwarp arguments for the DEM -> UTM reprojection.
+
+    These are exactly the arguments QGIS 3.40's ``gdal:warpreproject`` built
+    for the parameters the plugin used to pass it (SOURCE_CRS None, bilinear,
+    no NODATA, no resolution, no extent, keep the data type, no creation
+    options, GeoTIFF output): QGIS ran ``gdalwarp -overwrite -t_srs EPSG:N
+    -r bilinear -of GTiff <in> <out>``. There is deliberately no ``-s_srs``:
+    the DEM's own embedded CRS is used, so USGS1m (which arrives in a
+    projected metre CRS) works. Do not add a hard-coded 4326 here.
+    """
+    return ["-overwrite", "-t_srs", "EPSG:%d" % int(epsg),
+            "-r", "bilinear", "-of", "GTiff"]
+
+
+def warp_to_utm(src_path, dst_path, epsg):
+    """Reproject ``src_path`` to UTM ``epsg`` (bilinear) into ``dst_path``.
+
+    Runs GDAL's own warper in-process (``gdal.Warp``, the library function the
+    ``gdalwarp`` program calls) with ``utm_warp_args``. It replaces
+    ``processing.run("gdal:warpreproject", ...)``, because RemTask.run() is on
+    a background QgsTask thread and QGIS Processing is not safe to call there
+    (code review v1, M2). gdal.Warp needs no Processing framework and is safe
+    to call from a worker thread on datasets that thread opened itself. With
+    the same arguments it writes the same file the algorithm wrote; the
+    parity test in tests/test_utm_warp.py compares the two byte for byte.
+
+    Raises RuntimeError when GDAL fails or writes nothing.
+    """
+    ds = gdal.Warp(dst_path, src_path, options=utm_warp_args(epsg))
+    if ds is None:  # only when GDAL exceptions are off
+        raise RuntimeError(
+            "gdal.Warp returned no dataset: %s" % gdal.GetLastErrorMsg())
+    ds = None  # close: flushes the GeoTIFF to disk
+    if not os.path.exists(dst_path):
+        raise RuntimeError("gdal.Warp wrote no output file.")
+    return dst_path
 
 
 # --------------------------------------------------------------------------- #
