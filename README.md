@@ -92,10 +92,11 @@ whole basin.
 
 ## Tests
 
-The `tests/` folder holds small offline tests of the native engine. They use
-synthetic rasters and need only numpy, scipy and the GDAL Python bindings (no
-QGIS, network or API key). From the repository root, with a Python that has
-those libraries:
+The `tests/` folder holds small offline tests of the native engine and of API
+key redaction in error messages. They use synthetic rasters and a mocked
+network, and need only numpy, scipy, requests and the GDAL Python bindings (no
+QGIS, network or real API key). From the repository root, with a Python that
+has those libraries:
 
 ```
 python -m unittest discover -s tests -v
@@ -116,6 +117,7 @@ river_rem/
   styling.py            pseudocolor REM styling + layer loading
 tests/
   test_native_rem.py    offline tests of the native engine (output, peak memory)
+  test_key_redaction.py the API key never reaches an error message or log line
 ```
 
 Per-run outputs land in `rem_outputs/<slug>_<timestamp>/` under the project root

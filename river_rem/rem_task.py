@@ -149,7 +149,9 @@ class RemTask(QgsTask):
                 except Exception as e:  # try the next coarser dataset
                     label = "%s@%sm" % (
                         cand.get("value", "?"), cand.get("res_m", "?"))
-                    errors.append("%s: %s" % (label, e))
+                    # Scrub the API key again here, whatever raised (review M1).
+                    errors.append("%s: %s" % (
+                        label, dem_selector.scrub_key(e, self.api_key)))
                     skipped.append("%s (%s)" % (
                         cand.get("value", "?"), _skip_reason(e)))
                     continue
@@ -252,7 +254,10 @@ class RemTask(QgsTask):
 
         except Exception:
             # Capture the full traceback as a string; surface it in finished().
-            self.exc = traceback.format_exc()
+            # It reaches the message bar and QgsMessageLog, so the API key is
+            # scrubbed from it (code review v1, M1).
+            self.exc = dem_selector.scrub_key(
+                traceback.format_exc(), self.api_key)
             return False
 
     # -- callback (MAIN thread) ----------------------------------------------

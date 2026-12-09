@@ -44,10 +44,14 @@ what the code can't tell you: locked decisions, invariants, gotchas, and git rul
   real river (e.g. Snake River near Grand Teton), and confirm a styled REM appears — capture
   evidence, don't just assert success.
 - **Open review findings:** see `river_rem code review v1.md` (2026-07 adversarial review,
-  verdict FIX-FIRST) — M1 API key can leak through unredacted server-error text, M2
-  Processing/GRASS run off the main thread. Close these before shared use; the doc's "Do not
-  regress" list is binding when touching that code. H1 (unbounded memory near the 1 m area cap)
-  was fixed in 0.1.14: `native_rem` streams the DEM in row-blocks, pinned by `tests/`.
+  verdict FIX-FIRST) — M2 Processing/GRASS run off the main thread. Close it before shared
+  use; the doc's "Do not regress" list is binding when touching that code. H1 (unbounded memory
+  near the 1 m area cap) was fixed in 0.1.14: `native_rem` streams the DEM in row-blocks, pinned
+  by `tests/`. M1 (API key leaking through error text) was fixed in 0.1.15: every message from
+  `dem_selector` and `rem_task` (server text, requests' exception text, which quotes the full
+  URL, and the logged traceback) goes through `dem_selector.scrub_key`, pinned by
+  `tests/test_key_redaction.py`. Route any new error or log text that could hold the key
+  through `scrub_key`.
 
 ## Sources
 
