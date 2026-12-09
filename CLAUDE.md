@@ -44,9 +44,10 @@ what the code can't tell you: locked decisions, invariants, gotchas, and git rul
   real river (e.g. Snake River near Grand Teton), and confirm a styled REM appears — capture
   evidence, don't just assert success.
 - **Open review findings:** see `river_rem code review v1.md` (2026-07 adversarial review,
-  verdict FIX-FIRST) — H1 unbounded memory near the 1 m area cap, M1 API key can leak through
-  unredacted server-error text, M2 Processing/GRASS run off the main thread. Close these before
-  large-extent or shared use; the doc's "Do not regress" list is binding when touching that code.
+  verdict FIX-FIRST) — M1 API key can leak through unredacted server-error text, M2
+  Processing/GRASS run off the main thread. Close these before shared use; the doc's "Do not
+  regress" list is binding when touching that code. H1 (unbounded memory near the 1 m area cap)
+  was fixed in 0.1.14: `native_rem` streams the DEM in row-blocks, pinned by `tests/`.
 
 ## Sources
 

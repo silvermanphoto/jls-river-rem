@@ -10,6 +10,7 @@ rem_outputs/
 # Python caches
 __pycache__/
 *.pyc
+.pytest_cache/
 
 # macOS cruft
 .DS_Store
