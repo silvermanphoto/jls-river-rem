@@ -44,9 +44,21 @@ what the code can't tell you: locked decisions, invariants, gotchas, and git rul
   real river (e.g. Snake River near Grand Teton), and confirm a styled REM appears — capture
   evidence, don't just assert success.
 - **Open review findings:** see `river_rem code review v1.md` (2026-07 adversarial review,
-  verdict FIX-FIRST) — H1 unbounded memory near the 1 m area cap, M1 API key can leak through
-  unredacted server-error text, M2 Processing/GRASS run off the main thread. Close these before
-  large-extent or shared use; the doc's "Do not regress" list is binding when touching that code.
+  verdict FIX-FIRST) — M2 (Processing run off the main thread) is partly fixed in 0.1.16: the
+  DEM → UTM warp no longer uses `processing.run`; `rem_engine.warp_to_utm` calls `gdal.Warp`
+  in-process with the exact gdalwarp arguments `gdal:warpreproject` built (output byte-identical
+  to `gdalwarp`, pinned by `tests/test_utm_warp.py`). The GRASS centerline fallback
+  (`centerline.grass_centerline`) still calls `processing.run` on the worker thread: a recorded
+  risk, not a fix (comment in the code; the test allows no other `processing.run`). Closing it
+  needs QGIS: run the two GRASS algorithms on the main thread (`QgsProcessingAlgRunnerTask`
+  chained from `RemTask.finished`), then the review's 10-run acceptance check. The doc's
+  "Do not regress" list is binding when touching that code. H1 (unbounded memory
+  near the 1 m area cap) was fixed in 0.1.14: `native_rem` streams the DEM in row-blocks, pinned
+  by `tests/`. M1 (API key leaking through error text) was fixed in 0.1.15: every message from
+  `dem_selector` and `rem_task` (server text, requests' exception text, which quotes the full
+  URL, and the logged traceback) goes through `dem_selector.scrub_key`, pinned by
+  `tests/test_key_redaction.py`. Route any new error or log text that could hold the key
+  through `scrub_key`.
 
 ## Sources
 

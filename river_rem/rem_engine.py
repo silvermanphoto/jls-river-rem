@@ -23,6 +23,7 @@ automatically if present.
 
 Public API (keep signatures stable — other modules call these):
     utm_epsg_for(lon, lat) -> int
+    warp_to_utm(src_path, dst_path, epsg) -> str
     make_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None) -> dict
         returns {"rem_tif": str, "viz_tif": str|None, "engine": str}
 
@@ -63,6 +64,48 @@ def utm_epsg_for(lon, lat):
         zone = 60
     base = 32600 if float(lat) >= 0.0 else 32700
     return base + zone
+
+
+# --------------------------------------------------------------------------- #
+# DEM -> UTM reprojection (in-process GDAL, safe off the main thread)
+# --------------------------------------------------------------------------- #
+def utm_warp_args(epsg):
+    """The gdalwarp arguments for the DEM -> UTM reprojection.
+
+    These are exactly the arguments QGIS 3.40's ``gdal:warpreproject`` built
+    for the parameters the plugin used to pass it (SOURCE_CRS None, bilinear,
+    no NODATA, no resolution, no extent, keep the data type, no creation
+    options, GeoTIFF output): QGIS ran ``gdalwarp -overwrite -t_srs EPSG:N
+    -r bilinear -of GTiff <in> <out>``. There is deliberately no ``-s_srs``:
+    the DEM's own embedded CRS is used, so USGS1m (which arrives in a
+    projected metre CRS) works. Do not add a hard-coded 4326 here.
+    """
+    return ["-overwrite", "-t_srs", "EPSG:%d" % int(epsg),
+            "-r", "bilinear", "-of", "GTiff"]
+
+
+def warp_to_utm(src_path, dst_path, epsg):
+    """Reproject ``src_path`` to UTM ``epsg`` (bilinear) into ``dst_path``.
+
+    Runs GDAL's own warper in-process (``gdal.Warp``, the library function the
+    ``gdalwarp`` program calls) with ``utm_warp_args``. It replaces
+    ``processing.run("gdal:warpreproject", ...)``, because RemTask.run() is on
+    a background QgsTask thread and QGIS Processing is not safe to call there
+    (code review v1, M2). gdal.Warp needs no Processing framework and is safe
+    to call from a worker thread on datasets that thread opened itself. With
+    the same arguments it writes the same file the algorithm wrote; the
+    parity test in tests/test_utm_warp.py compares the two byte for byte.
+
+    Raises RuntimeError when GDAL fails or writes nothing.
+    """
+    ds = gdal.Warp(dst_path, src_path, options=utm_warp_args(epsg))
+    if ds is None:  # only when GDAL exceptions are off
+        raise RuntimeError(
+            "gdal.Warp returned no dataset: %s" % gdal.GetLastErrorMsg())
+    ds = None  # close: flushes the GeoTIFF to disk
+    if not os.path.exists(dst_path):
+        raise RuntimeError("gdal.Warp wrote no output file.")
+    return dst_path
 
 
 # --------------------------------------------------------------------------- #
@@ -168,9 +211,13 @@ IDW_POWER = 1.0
 # Small epsilon added to distances so a query point coincident with a sample
 # doesn't divide by zero.
 IDW_EPS = 1e-6
-# Pixels processed per IDW chunk. Bounds peak memory: each chunk holds only
-# (chunk x k) distance/index/elevation arrays, so a regional COP30 scene of tens
-# of millions of pixels stays well within RAM. 1e6 -> ~0.16 GB per block at k=20.
+# Pixels per block of the native engine. Bounds peak memory: the DEM is read,
+# interpolated and written one row-block of about this many pixels at a time,
+# and each IDW query holds only (chunk x k) distance/index/weight arrays. No
+# array the size of the whole grid is ever built, so a near-cap 1 m request
+# (USGS1m, 250 km2 = 2.5e8 px) needs no more RAM than a small one. Measured
+# peak at 1e6 and k=20: about 0.95 GB of numpy arrays (mostly the float64
+# query temporaries), whatever the grid size; the cost scales with this value.
 NATIVE_CHUNK_PIXELS = 1_000_000
 
 
@@ -181,6 +228,12 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
     Uses only QGIS-bundled libraries (numpy, scipy, osgeo.gdal). Writes
     ``<demstem>_REM.tif`` (Float32, same grid/CRS as the input DEM, NoData
     preserved). ``viz_tif`` is None — QGIS applies the pseudocolor itself.
+
+    Memory: the DEM is streamed in full-width row-blocks of about
+    NATIVE_CHUNK_PIXELS pixels (read block -> world coords -> query ->
+    subtract -> write block), so peak memory does not grow with the grid size
+    (code review v1, H1). The result is identical to interpolating the whole
+    grid at once: every pixel's IDW query is independent of its neighbours.
 
     Returns:
         dict: {"rem_tif": <path>, "viz_tif": None, "engine": "native"}
@@ -194,7 +247,7 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
             except Exception:
                 pass
 
-    # ----- 1. Read the DEM grid -------------------------------------------- #
+    # ----- 1. Open the DEM grid (metadata only; pixels are streamed) ------- #
     ds = gdal.Open(dem_utm_path, gdal.GA_ReadOnly)
     if ds is None:
         raise RuntimeError("native_rem: cannot open DEM %r" % dem_utm_path)
@@ -205,15 +258,7 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
     gt = ds.GetGeoTransform()       # (ox, px_w, rot1, oy, rot2, px_h)
     proj = ds.GetProjection()
     nodata = band.GetNoDataValue()
-
-    dem = band.ReadAsArray().astype("float32")  # float32 halves peak memory
     _progress(15.0)
-
-    # Mask of valid DEM pixels (exclude NoData and non-finite).
-    if nodata is not None:
-        valid_mask = np.isfinite(dem) & (dem != nodata)
-    else:
-        valid_mask = np.isfinite(dem)
 
     # Pixel size (metres, since DEM is UTM). gt[1] is +west->east, gt[5] is
     # negative (north->south); use magnitudes.
@@ -245,15 +290,17 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
     rows = np.floor(inv_gt[3] + inv_gt[4] * sample_xy[:, 0] + inv_gt[5] * sample_xy[:, 1]).astype(int)
 
     # Keep only samples that fall inside the grid AND on a valid DEM pixel.
+    # The elevations are read block by block, never as one whole-grid array.
     in_grid = (cols >= 0) & (cols < nx) & (rows >= 0) & (rows < ny)
     s_xy = sample_xy[in_grid]
     s_rows = rows[in_grid]
     s_cols = cols[in_grid]
-    if s_xy.shape[0] > 0:
-        on_valid = valid_mask[s_rows, s_cols]
-        s_xy = s_xy[on_valid]
-        s_rows = s_rows[on_valid]
-        s_cols = s_cols[on_valid]
+    block_rows = _block_rows(nx)
+    sample_z, on_valid = _read_dem_samples(
+        band, s_rows, s_cols, nodata, block_rows
+    )
+    s_xy = s_xy[on_valid]
+    sample_z = sample_z[on_valid]
 
     if s_xy.shape[0] == 0:
         ds = None
@@ -261,56 +308,21 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
             "native_rem: no centerline samples fell on valid DEM pixels"
         )
 
-    sample_z = dem[s_rows, s_cols]
     _progress(45.0)
 
-    # ----- 3. IDW-interpolate the river surface across the whole grid ------ #
-    # Build the KDTree on river-surface sample positions, then query every valid
-    # DEM pixel for its k nearest samples and inverse-distance-weight their
-    # elevations. The query runs in CHUNKS so peak memory stays bounded on large
-    # (regional COP30) scenes — only NATIVE_CHUNK_PIXELS x k arrays exist at once.
+    # ----- 3-5. Stream: read block -> IDW river surface -> REM -> write ---- #
+    # Build the KDTree on river-surface sample positions, then, one row-block
+    # at a time, query every valid DEM pixel for its k nearest samples,
+    # inverse-distance-weight their elevations, subtract that river surface
+    # from the DEM and write the block. Only one block of pixels and one
+    # NATIVE_CHUNK_PIXELS x k query exist at once.
     tree = cKDTree(s_xy)
-
-    vr, vc = np.where(valid_mask)          # row/col of every valid pixel
-    n_valid = vr.shape[0]
 
     k = int(min(IDW_K, s_xy.shape[0]))
     if k < 1:
         k = 1
 
-    river_surface = np.empty(n_valid, dtype="float32")
-    chunk = int(NATIVE_CHUNK_PIXELS)
-    for start in range(0, n_valid, chunk):
-        end = min(start + chunk, n_valid)
-        rc = vr[start:end]
-        cc = vc[start:end]
-        # Pixel-centre world coords for this block (rotation-free DEMs).
-        qx = gt[0] + (cc + 0.5) * gt[1] + (rc + 0.5) * gt[2]
-        qy = gt[3] + (cc + 0.5) * gt[4] + (rc + 0.5) * gt[5]
-        q_xy = np.column_stack([qx, qy])
-
-        # scipy 1.5.x uses n_jobs=; newer renamed it workers=. _kdtree_query
-        # tries both, then neither — works across the scipy versions QGIS ships.
-        dist, idx = _kdtree_query(tree, q_xy, k)
-        if k == 1:
-            dist = dist[:, None]
-            idx = idx[:, None]
-
-        w = 1.0 / np.power(dist + IDW_EPS, IDW_POWER)        # inverse-distance
-        neigh_z = sample_z[idx]                              # (block, k)
-        river_surface[start:end] = (np.sum(w * neigh_z, axis=1)
-                                    / np.sum(w, axis=1)).astype("float32")
-
-        # Progress across the chunked sweep: 45% -> 85%.
-        if n_valid:
-            _progress(45.0 + 40.0 * (end / float(n_valid)))
-
-    # ----- 4. REM = DEM - interpolated river surface ----------------------- #
     out_nodata = -9999.0
-    rem = np.full((ny, nx), out_nodata, dtype="float32")
-    rem[vr, vc] = (dem[vr, vc] - river_surface).astype("float32")
-
-    # ----- 5. Write <demstem>_REM.tif -------------------------------------- #
     stem = os.path.splitext(os.path.basename(dem_utm_path))[0]
     rem_tif = os.path.join(out_dir, "%s_REM.tif" % stem)
 
@@ -319,13 +331,69 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
         rem_tif, nx, ny, 1, gdal.GDT_Float32,
         options=["COMPRESS=DEFLATE", "TILED=YES"],
     )
-    out_ds.SetGeoTransform(gt)
-    out_ds.SetProjection(proj)
-    out_band = out_ds.GetRasterBand(1)
-    out_band.WriteArray(rem)
-    out_band.SetNoDataValue(out_nodata)
-    out_band.FlushCache()
-    out_ds = None
+    try:
+        out_ds.SetGeoTransform(gt)
+        out_ds.SetProjection(proj)
+        out_band = out_ds.GetRasterBand(1)
+        out_band.SetNoDataValue(out_nodata)
+
+        # Whole output tiles per block where the block is tall enough, so
+        # GDAL writes each compressed tile once.
+        tile_h = out_band.GetBlockSize()[1]
+        block_rows = _block_rows(nx, tile_h)
+        chunk = int(NATIVE_CHUNK_PIXELS)
+
+        for row0 in range(0, ny, block_rows):
+            h = min(block_rows, ny - row0)
+            dem = band.ReadAsArray(0, row0, nx, h).astype("float32")
+            valid = _valid_mask(dem, nodata)
+            rem = np.full((h, nx), out_nodata, dtype="float32")
+
+            vr, vc = np.nonzero(valid)     # block-local row/col of valid pixels
+            for start in range(0, vr.shape[0], chunk):
+                end = min(start + chunk, vr.shape[0])
+                br = vr[start:end]
+                cc = vc[start:end]
+                rc = br + row0             # grid row
+                # Pixel-centre world coords for this chunk (rotation-free DEMs).
+                qx = gt[0] + (cc + 0.5) * gt[1] + (rc + 0.5) * gt[2]
+                qy = gt[3] + (cc + 0.5) * gt[4] + (rc + 0.5) * gt[5]
+                q_xy = np.column_stack([qx, qy])
+
+                # scipy 1.5.x uses n_jobs=; newer renamed it workers=.
+                # _kdtree_query tries both, then neither — works across the
+                # scipy versions QGIS ships.
+                dist, idx = _kdtree_query(tree, q_xy, k)
+                if k == 1:
+                    dist = dist[:, None]
+                    idx = idx[:, None]
+
+                w = 1.0 / np.power(dist + IDW_EPS, IDW_POWER)  # inverse-distance
+                neigh_z = sample_z[idx]                        # (chunk, k)
+                river_surface = (np.sum(w * neigh_z, axis=1)
+                                 / np.sum(w, axis=1)).astype("float32")
+
+                # REM = DEM - interpolated river surface.
+                rem[br, cc] = (dem[br, cc] - river_surface).astype("float32")
+
+            out_band.WriteArray(rem, 0, row0)
+
+            # Progress across the streamed sweep: 45% -> 95%.
+            _progress(45.0 + 50.0 * ((row0 + h) / float(ny)))
+
+        out_band.FlushCache()
+        out_band = None
+        out_ds = None
+    except BaseException:
+        # Never leave a half-written REM behind for the caller to load.
+        out_band = None
+        out_ds = None
+        ds = None
+        try:
+            driver.Delete(rem_tif)
+        except Exception:
+            pass
+        raise
     ds = None  # close input DEM
 
     _progress(100.0)
@@ -335,6 +403,56 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+def _valid_mask(dem, nodata):
+    """Boolean mask of valid DEM pixels (not NoData and finite)."""
+    if nodata is not None:
+        return np.isfinite(dem) & (dem != nodata)
+    return np.isfinite(dem)
+
+
+def _block_rows(nx, tile_h=1):
+    """Rows per streamed block: about NATIVE_CHUNK_PIXELS pixels of a grid nx
+    pixels wide, at least one row, and a whole number of output tiles
+    (tile_h rows) when a block is at least one tile tall."""
+    rows = max(1, int(NATIVE_CHUNK_PIXELS) // max(1, int(nx)))
+    if tile_h > 1 and rows >= tile_h:
+        rows -= rows % tile_h
+    return rows
+
+
+def _read_dem_samples(band, rows, cols, nodata, block_rows):
+    """Read DEM elevations at the given (row, col) pixels without loading the
+    whole grid.
+
+    Samples are grouped by row-block and each group reads only the window that
+    spans its own rows and columns (at most block_rows x grid width pixels).
+
+    Returns:
+        (z, ok): float32 elevations and a boolean mask of samples on valid
+        (non-NoData, finite) pixels, both in the order of ``rows``/``cols``.
+    """
+    n = rows.shape[0]
+    z = np.zeros(n, dtype="float32")
+    ok = np.zeros(n, dtype=bool)
+    if n == 0:
+        return z, ok
+    group = rows // block_rows
+    order = np.argsort(group, kind="stable")
+    bounds = np.flatnonzero(np.diff(group[order])) + 1
+    for sel in np.split(order, bounds):
+        r = rows[sel]
+        c = cols[sel]
+        r0 = int(r.min())
+        c0 = int(c.min())
+        win = band.ReadAsArray(
+            c0, r0, int(c.max()) - c0 + 1, int(r.max()) - r0 + 1
+        ).astype("float32")
+        vals = win[r - r0, c - c0]
+        z[sel] = vals
+        ok[sel] = _valid_mask(vals, nodata)
+    return z, ok
+
+
 def _kdtree_query(tree, query_xy, k):
     """cKDTree.query across scipy versions (workers vs n_jobs vs neither)."""
     try:

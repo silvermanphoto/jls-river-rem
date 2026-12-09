@@ -4,9 +4,16 @@ Orchestration (all in run(), off the main thread):
 
     1. Pick the highest-available DEM candidate list (dem_selector) and try
        each in order until one downloads -> raw dem.tif (EPSG:4326 GTiff).
-    2. Reproject that DEM to the local UTM zone with gdal:warpreproject
-       (bilinear) -> dem_utm.tif.
+    2. Reproject that DEM to the local UTM zone with rem_engine.warp_to_utm
+       (in-process gdal.Warp, bilinear) -> dem_utm.tif.
     3. Get a river centerline (centerline): manual layer / Overpass / GRASS.
+
+Threading (code review v1, M2): QGIS Processing is not safe to call off the
+main thread, and run() is on a worker thread. Stage 2 therefore no longer uses
+processing.run("gdal:warpreproject"); it calls GDAL directly with the same
+gdalwarp arguments. The GRASS centerline fallback in Stage 3 still calls
+processing.run from this thread: a known, recorded risk (see
+centerline.grass_centerline), not a removed one.
     4. Generate the REM (rem_engine): riverrem wrap, native scipy fallback.
 
 run() NEVER touches QgsProject, layers, or any GUI object. It only computes,
@@ -18,8 +25,6 @@ the task manager calls back on the main thread.
 import os
 import traceback
 
-import processing
-
 from qgis.PyQt.QtCore import QCoreApplication
 
 from qgis.core import (
@@ -27,7 +32,6 @@ from qgis.core import (
     QgsTask,
     QgsProject,
     QgsVectorLayer,
-    QgsCoordinateReferenceSystem,
 )
 
 from . import dem_selector
@@ -149,7 +153,9 @@ class RemTask(QgsTask):
                 except Exception as e:  # try the next coarser dataset
                     label = "%s@%sm" % (
                         cand.get("value", "?"), cand.get("res_m", "?"))
-                    errors.append("%s: %s" % (label, e))
+                    # Scrub the API key again here, whatever raised (review M1).
+                    errors.append("%s: %s" % (
+                        label, dem_selector.scrub_key(e, self.api_key)))
                     skipped.append("%s (%s)" % (
                         cand.get("value", "?"), _skip_reason(e)))
                     continue
@@ -169,26 +175,19 @@ class RemTask(QgsTask):
             utm_epsg = rem_engine.utm_epsg_for(centroid_lon, centroid_lat)
 
             dem_utm_path = os.path.join(self.out_root, "dem_utm.tif")
-            processing.run(
-                "gdal:warpreproject",
-                {
-                    "INPUT": dem_path,
-                    # SOURCE_CRS omitted (None): use the DEM's OWN embedded CRS.
-                    # OpenTopography returns global DEMs in EPSG:4326/4269 but
-                    # USGS1m comes in a projected metre CRS (UTM) — hard-coding
-                    # 4326 mangled those into no output. None handles all cases.
-                    "SOURCE_CRS": None,
-                    "TARGET_CRS": QgsCoordinateReferenceSystem("EPSG:%d" % utm_epsg),
-                    "RESAMPLING": 1,          # 1 = bilinear
-                    "NODATA": None,
-                    "TARGET_RESOLUTION": None,
-                    "OPTIONS": "",
-                    "DATA_TYPE": 0,           # 0 = keep input type
-                    "TARGET_EXTENT": None,
-                    "MULTITHREADING": False,
-                    "OUTPUT": dem_utm_path,
-                },
-            )
+            # In-process gdal.Warp, not processing.run("gdal:warpreproject"):
+            # this is a background thread, where QGIS Processing is not safe
+            # (code review v1, M2). warp_to_utm passes the exact gdalwarp
+            # arguments the algorithm built, with no -s_srs, so the DEM's OWN
+            # embedded CRS is used: OpenTopography returns global DEMs in
+            # EPSG:4326/4269 but USGS1m comes in a projected metre CRS (UTM).
+            # Do not hard-code 4326 or move this back into Processing.
+            try:
+                rem_engine.warp_to_utm(dem_path, dem_utm_path, utm_epsg)
+            except Exception as e:
+                raise RuntimeError(
+                    "DEM reprojection to UTM failed: %s"
+                    % dem_selector.scrub_key(e, self.api_key)) from None
             if not os.path.exists(dem_utm_path):
                 raise RuntimeError("DEM reprojection to UTM failed (no output).")
 
@@ -208,6 +207,10 @@ class RemTask(QgsTask):
                 if not manual_layer.isValid():
                     manual_layer = None
 
+            # Known risk (code review v1, M2): when there is no manual layer
+            # and Overpass finds no waterway, get_centerline falls back to
+            # GRASS through processing.run, still on this worker thread. See
+            # centerline.grass_centerline before changing this.
             centerline_shp = centerline_mod.get_centerline(
                 (south, north, west, east),
                 dem_utm_path,
@@ -252,7 +255,10 @@ class RemTask(QgsTask):
 
         except Exception:
             # Capture the full traceback as a string; surface it in finished().
-            self.exc = traceback.format_exc()
+            # It reaches the message bar and QgsMessageLog, so the API key is
+            # scrubbed from it (code review v1, M1).
+            self.exc = dem_selector.scrub_key(
+                traceback.format_exc(), self.api_key)
             return False
 
     # -- callback (MAIN thread) ----------------------------------------------

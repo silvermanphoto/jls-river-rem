@@ -82,12 +82,25 @@ importing osmnx. If a working RiverREM installation is present, the plugin
 still uses it automatically and applies its hillshade-color blend; the native
 engine is the fallback that makes the plugin work out of the box.
 
-## Known limitation
+## Memory use
 
-The native engine interpolates the full raster in one pass, so a very large or
-very fine (1 m) extent can exhaust memory. Keep the view to a river *reach*
-rather than a whole basin. A chunked interpolation and a resolution-aware area
-cap are the first planned improvements.
+The native engine reads, interpolates and writes the DEM one block of rows at a
+time, so its memory use stays about the same whatever the size of the view:
+roughly 1 GB at the default block size, even near the 250 km² cap of a 1 m
+request. Large extents still take longer, so a river *reach* is quicker than a
+whole basin.
+
+## Tests
+
+The `tests/` folder holds small offline tests of the native engine and of API
+key redaction in error messages. They use synthetic rasters and a mocked
+network, and need only numpy, scipy, requests and the GDAL Python bindings (no
+QGIS, network or real API key). From the repository root, with a Python that
+has those libraries:
+
+```
+python -m unittest discover -s tests -v
+```
 
 ## Repository layout
 
@@ -102,6 +115,9 @@ river_rem/
   rem_engine.py         RiverREM wrap + native scipy KDTree IDW engine
   rem_task.py           background QgsTask orchestrating the pipeline
   styling.py            pseudocolor REM styling + layer loading
+tests/
+  test_native_rem.py    offline tests of the native engine (output, peak memory)
+  test_key_redaction.py the API key never reaches an error message or log line
 ```
 
 Per-run outputs land in `rem_outputs/<slug>_<timestamp>/` under the project root
