@@ -248,6 +248,19 @@ def grass_centerline(dem_utm_path, out_shp):
 
     Returns the ``out_shp`` path on success, or ``None`` on any failure (so the
     orchestrator raises only after the manual + OSM providers are also exhausted).
+
+    KNOWN RISK, RECORDED, NOT FIXED (code review v1, M2): this runs inside
+    RemTask.run(), on a background QgsTask thread, and calls
+    ``processing.run`` there. QGIS Processing is not guaranteed safe off the
+    main thread, and the GRASS algorithms (a subprocess plus a temporary
+    mapset) are the riskiest case: a possible intermittent crash or hang, never
+    reproduced. Each call is inside the try below, so a raised error only
+    returns ``None`` and cannot corrupt the task's state; a native crash is not
+    caught by that. The DEM warp in rem_task no longer uses Processing; this
+    fallback is the only Processing left on the worker thread. Do not move more
+    Processing work onto this thread. The real fix is to run these two
+    algorithms on the main thread (QgsProcessingAlgRunnerTask chained from
+    RemTask.finished), which needs QGIS to build and test.
     """
     # Imported lazily: ``processing`` only exists inside a running QGIS, so a
     # standalone py_compile / import of this module must not require it.
@@ -259,6 +272,7 @@ def grass_centerline(dem_utm_path, out_shp):
     if not dem_utm_path or not os.path.isfile(dem_utm_path):
         return None
 
+    # processing.run below is on the worker thread: known risk, see docstring.
     try:
         threshold = _grass_threshold_for_dem(dem_utm_path)
 

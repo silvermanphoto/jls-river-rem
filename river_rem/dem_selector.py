@@ -23,7 +23,9 @@ Selection logic (locked spec):
 from __future__ import annotations
 
 import math
+import re
 from typing import Callable, List, Dict, Optional
+from urllib.parse import quote, quote_plus
 
 import requests
 
@@ -191,6 +193,32 @@ def _redact(url: str) -> str:
     return f"{head}API_Key=***{suffix}"
 
 
+# Any ``API_Key=<value>`` pair, e.g. inside a URL that a requests exception or a
+# server error page echoes back. The value runs to the next URL/quote boundary.
+_KEY_PAIR_RE = re.compile(r"(API_Key=)[^&\s'\"<>()]*", re.IGNORECASE)
+
+
+def scrub_key(text, api_key: str = "") -> str:
+    """Return ``text`` (any object; ``str()`` is taken) with the API key removed.
+
+    Every user-facing or logged message that might carry server text, a
+    requests exception (which embeds the full request URL, key included) or a
+    traceback goes through here (code review v1, M1). The literal key and its
+    URL-encoded forms become ``***``, and so does the value of any remaining
+    ``API_Key=`` pair. An empty key is never used as a search string, so it
+    cannot splice ``***`` between every character.
+    """
+    if text is None:
+        return ""
+    text = str(text)
+    if api_key:
+        for form in sorted({api_key, quote(api_key, safe=""), quote_plus(api_key)},
+                           key=len, reverse=True):
+            if form:
+                text = text.replace(form, "***")
+    return _KEY_PAIR_RE.sub(r"\1***", text)
+
+
 def download_dem(candidate: Dict, bbox, api_key: str, out_path: str,
                  progress_cb: Optional[Callable[[float], None]] = None) -> str:
     """Download one DEM candidate to ``out_path`` as a GeoTIFF.
@@ -235,12 +263,20 @@ class _TruncatedDownload(Exception):
 def _stream_one(url, params, out_path, label, progress_cb):
     """One download attempt. Raises _TruncatedDownload on a short/unreadable
     body or network error (retryable); requests.HTTPError / RuntimeError on the
-    permanent failures (auth, area-too-large, no-coverage, error payload)."""
+    permanent failures (auth, area-too-large, no-coverage, error payload).
+
+    Every message raised here is passed through :func:`scrub_key` first: the
+    server's error text and requests' own exception text (which quotes the
+    full request URL) can both carry ``API_Key``. Exceptions that may hold the
+    key are not chained (``from None``) so a logged traceback cannot show them.
+    """
+    api_key = params.get("API_Key", "")
     try:
         resp = requests.get(url, params=params, stream=True,
                             timeout=_REQUEST_TIMEOUT)
     except requests.RequestException as exc:
-        raise _TruncatedDownload(f"network error: {exc}") from exc
+        raise _TruncatedDownload(
+            f"network error: {scrub_key(exc, api_key)}") from None
 
     safe_url = _redact(resp.url) if resp is not None else _redact(url)
 
@@ -251,7 +287,9 @@ def _stream_one(url, params, out_path, label, progress_cb):
         # 400 area-too-large / bad params), but never echo the key-bearing URL.
         detail = ""
         try:
-            detail = resp.text.strip()
+            # Scrub BEFORE trimming, so a key cut at the trim point can't leave
+            # a partial key behind.
+            detail = scrub_key(resp.text.strip(), api_key)
         except Exception:
             detail = ""
         # Keep the detail terse so the message bar stays readable.
@@ -288,7 +326,7 @@ def _stream_one(url, params, out_path, label, progress_cb):
     if "text" in content_type or "json" in content_type or "html" in content_type:
         body = ""
         try:
-            body = resp.text.strip()
+            body = scrub_key(resp.text.strip(), api_key)
         except Exception:
             body = ""
         resp.close()
@@ -323,10 +361,13 @@ def _stream_one(url, params, out_path, label, progress_cb):
                         progress_cb(100.0 * (1.0 - math.exp(
                             -written / (60.0 * 1024 * 1024))))
     except OSError as exc:
+        # requests' stream errors are OSErrors too, and their text can quote
+        # the request URL.
         resp.close()
         raise RuntimeError(
-            f"Failed writing DEM {label} to {out_path}: {exc}"
-        ) from exc
+            f"Failed writing DEM {label} to {out_path}: "
+            f"{scrub_key(exc, api_key)}"
+        ) from None
     finally:
         resp.close()
 
