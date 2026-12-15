@@ -101,16 +101,18 @@ def _whole_grid_reference(dem_path, centerline_shp):
     valid = np.isfinite(dem) & (dem != nodata)
 
     pixel_size = (abs(gt[1]) + abs(gt[5])) / 2.0
-    xy = rem_engine._densify_centerline(
-        centerline_shp, step_m=rem_engine.CENTERLINE_SAMPLE_STEP_PX * pixel_size)
+    xy, ids = rem_engine._densify_centerline(
+        centerline_shp, step_m=rem_engine.CENTERLINE_SAMPLE_STEP_PX * pixel_size,
+        with_line_ids=True)
     inv = gdal.InvGeoTransform(gt)
     cols = np.floor(inv[0] + inv[1] * xy[:, 0] + inv[2] * xy[:, 1]).astype(int)
     rows = np.floor(inv[3] + inv[4] * xy[:, 0] + inv[5] * xy[:, 1]).astype(int)
     keep = (cols >= 0) & (cols < nx) & (rows >= 0) & (rows < ny)
-    xy, rows, cols = xy[keep], rows[keep], cols[keep]
+    xy, rows, cols, ids = xy[keep], rows[keep], cols[keep], ids[keep]
     keep = valid[rows, cols]
-    xy, rows, cols = xy[keep], rows[keep], cols[keep]
-    z = dem[rows, cols]
+    xy, rows, cols, ids = xy[keep], rows[keep], cols[keep], ids[keep]
+    # The river surface only falls downstream along each line (REM-03).
+    z = rem_engine._monotonic_profiles(dem[rows, cols], ids)
 
     tree = cKDTree(xy)
     k = int(min(rem_engine.IDW_K, xy.shape[0]))

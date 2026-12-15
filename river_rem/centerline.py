@@ -39,9 +39,15 @@ OVERPASS_HEADERS = {
     "User-Agent": "QGIS-River-REM-plugin/0.1 (+https://github.com/silvermanphoto)"
 }
 
-# Which waterway tag values count as a usable centerline. Anchored regex so we
-# match the whole value, not a substring.
-WATERWAY_REGEX = "^(river|stream|canal)$"
+# Which waterway tag values are fetched. Anchored regex so we match the whole
+# value, not a substring. Canals are never used: they are not the river.
+WATERWAY_REGEX = "^(river|stream)$"
+# Only ways tagged waterway=river are used when the view has any; streams are
+# used only when it has none. Every waterway sets the river surface, so a
+# tributary high on a bench or canyon side would otherwise read as "water
+# level" and mark the ground below it as under water (code review 2026-12,
+# REM-03).
+WATERWAY_PREFERENCE = ("river", "stream")
 
 # GRASS stream-extract accumulation threshold, in CELLS. Lower => more (smaller)
 # streams extracted. ~0.25 km2 of drainage scaled by pixel area is computed at
@@ -85,19 +91,31 @@ def overpass_centerline(s, n, w, e, out_shp):
 
     elements = payload.get("elements") or []
 
-    # Collect way geometries as lists of (lon, lat) vertices, clipped to bbox.
-    # "out geom" inlines each way's node coordinates under element["geometry"].
+    # Collect way geometries as lists of (lon, lat) vertices, clipped to bbox,
+    # grouped by waterway tag. "out geom" inlines each way's node coordinates
+    # under element["geometry"]; vertex order is kept, and OpenStreetMap draws
+    # waterways downstream.
     clip_rect = (w, s, e, n)  # (minx, miny, maxx, maxy)
-    line_geoms = []
+    by_kind = {kind: [] for kind in WATERWAY_PREFERENCE}
     for el in elements:
         if el.get("type") != "way":
+            continue
+        kind = (el.get("tags") or {}).get("waterway")
+        if kind not in by_kind:
             continue
         geom = el.get("geometry")
         if not geom or len(geom) < 2:
             continue
         coords = [(pt["lon"], pt["lat"]) for pt in geom]
         clipped = _clip_line_to_rect(coords, clip_rect)
-        line_geoms.extend(clipped)
+        by_kind[kind].extend(clipped)
+
+    # Rivers when there are any; streams only when there are none.
+    line_geoms = []
+    for kind in WATERWAY_PREFERENCE:
+        if by_kind[kind]:
+            line_geoms = by_kind[kind]
+            break
 
     if not line_geoms:
         return None

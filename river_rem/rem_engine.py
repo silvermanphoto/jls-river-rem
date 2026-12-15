@@ -271,8 +271,9 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
     # ----- 2. Sample DEM elevations along the centerline ------------------- #
     # World-coordinate sample points, densified along every line segment at
     # ~CENTERLINE_SAMPLE_STEP_PX pixel spacing.
-    sample_xy = _densify_centerline(
-        centerline_shp, step_m=CENTERLINE_SAMPLE_STEP_PX * pixel_size
+    sample_xy, sample_line = _densify_centerline(
+        centerline_shp, step_m=CENTERLINE_SAMPLE_STEP_PX * pixel_size,
+        with_line_ids=True,
     )
     if sample_xy.shape[0] == 0:
         ds = None
@@ -293,6 +294,7 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
     # The elevations are read block by block, never as one whole-grid array.
     in_grid = (cols >= 0) & (cols < nx) & (rows >= 0) & (rows < ny)
     s_xy = sample_xy[in_grid]
+    s_line = sample_line[in_grid]
     s_rows = rows[in_grid]
     s_cols = cols[in_grid]
     block_rows = _block_rows(nx)
@@ -301,6 +303,10 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
     )
     s_xy = s_xy[on_valid]
     sample_z = sample_z[on_valid]
+    s_line = s_line[on_valid]
+    # A water surface only falls downstream: a raw DEM cell under a line that
+    # sits on a bank or canyon wall must not raise the river surface there.
+    sample_z = _monotonic_profiles(sample_z, s_line)
 
     if s_xy.shape[0] == 0:
         ds = None
@@ -343,6 +349,15 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
         block_rows = _block_rows(nx, tile_h)
         chunk = int(NATIVE_CHUNK_PIXELS)
 
+        # Exact statistics, gathered as the blocks stream past. GDAL's own
+        # approximate statistics sample a few tiles and can miss the river,
+        # which put the color ramp out of order (code review 2026-12, REM-04).
+        st_n = 0
+        st_min = math.inf
+        st_max = -math.inf
+        st_sum = 0.0
+        st_sumsq = 0.0
+
         for row0 in range(0, ny, block_rows):
             h = min(block_rows, ny - row0)
             dem = band.ReadAsArray(0, row0, nx, h).astype("float32")
@@ -378,9 +393,21 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
 
             out_band.WriteArray(rem, 0, row0)
 
+            vals = rem[valid].astype("float64")
+            if vals.size:
+                st_n += vals.size
+                st_min = min(st_min, float(vals.min()))
+                st_max = max(st_max, float(vals.max()))
+                st_sum += float(vals.sum())
+                st_sumsq += float(np.dot(vals, vals))
+
             # Progress across the streamed sweep: 45% -> 95%.
             _progress(45.0 + 50.0 * ((row0 + h) / float(ny)))
 
+        if st_n:
+            mean = st_sum / st_n
+            std = math.sqrt(max(0.0, st_sumsq / st_n - mean * mean))
+            out_band.SetStatistics(st_min, st_max, mean, std)
         out_band.FlushCache()
         out_band = None
         out_ds = None
@@ -466,13 +493,45 @@ def _kdtree_query(tree, query_xy, k):
     return tree.query(query_xy, k=k)
 
 
-def _densify_centerline(centerline_shp, step_m):
+def _monotonic_profiles(z, line_ids):
+    """Make the elevation profile of each line fall monotonically downstream.
+
+    Samples of one line arrive in drawing order. OpenStreetMap draws waterways
+    downstream; a hand-drawn line may run either way, so each line's direction
+    is taken from its own samples (the median of its first quarter against
+    the median of its last quarter), and each sample is replaced by the
+    running minimum from the upstream end. Samples with a negative id (GRASS
+    channel points, which have no order) are left as they are.
+    (Code review 2026-12, REM-03.)
+    """
+    z = np.asarray(z, dtype="float32").copy()
+    for lid in np.unique(line_ids):
+        if lid < 0:
+            continue
+        idx = np.flatnonzero(line_ids == lid)
+        if idx.size < 2:
+            continue
+        prof = z[idx]
+        q = max(1, idx.size // 4)
+        if np.median(prof[-q:]) > np.median(prof[:q]):
+            # Drawn upstream: run the minimum from the far end.
+            z[idx] = np.minimum.accumulate(prof[::-1])[::-1]
+        else:
+            z[idx] = np.minimum.accumulate(prof)
+    return z
+
+
+def _densify_centerline(centerline_shp, step_m, with_line_ids=False):
     """Read every LineString in the shapefile and return an (M, 2) array of
     world XY points sampled along the lines at ~step_m spacing.
 
     Reads with OGR (bundled). Handles LineString and MultiLineString. Always
     includes each segment's endpoints so short segments still contribute a
     sample.
+
+    With ``with_line_ids`` it returns ``(xy, ids)``: ``ids`` gives, for each
+    point, the index of the single LineString it came from, in drawing order,
+    or -1 for a point geometry.
     """
     if step_m <= 0:
         step_m = 1.0
@@ -485,20 +544,26 @@ def _densify_centerline(centerline_shp, step_m):
     layer = ds.GetLayer(0)
 
     pts = []
+    ids = []
+    counter = [0]
     feat = layer.GetNextFeature()
     while feat is not None:
         geom = feat.GetGeometryRef()
         if geom is not None:
-            _collect_line_points(geom, step_m, pts)
+            _collect_line_points(geom, step_m, pts, ids, counter)
         feat = layer.GetNextFeature()
     ds = None
 
     if not pts:
-        return np.empty((0, 2), dtype="float64")
-    return np.asarray(pts, dtype="float64")
+        xy = np.empty((0, 2), dtype="float64")
+    else:
+        xy = np.asarray(pts, dtype="float64")
+    if with_line_ids:
+        return xy, np.asarray(ids, dtype="int64")
+    return xy
 
 
-def _collect_line_points(geom, step_m, out):
+def _collect_line_points(geom, step_m, out, ids=None, counter=None):
     """Recursively densify a geometry into out (list of [x,y]).
 
     Handles (Multi)LineString (densified at step_m) and also Point/MultiPoint —
@@ -509,14 +574,21 @@ def _collect_line_points(geom, step_m, out):
     # Normalize away the Z/M flags so 2.5D geometries are handled the same.
     flat = ogr.GT_Flatten(gtype) if hasattr(ogr, "GT_Flatten") else gtype
 
+    if ids is None:
+        ids = []
+    if counter is None:
+        counter = [0]
+
     if flat == ogr.wkbPoint:
         out.append([geom.GetX(), geom.GetY()])
+        ids.append(-1)
         return
 
     if flat == ogr.wkbLineString:
         n = geom.GetPointCount()
         if n == 0:
             return
+        start = len(out)
         prev = geom.GetPoint_2D(0)
         out.append([prev[0], prev[1]])
         for i in range(1, n):
@@ -533,12 +605,14 @@ def _collect_line_points(geom, step_m, out):
                     ])
             out.append([cur[0], cur[1]])
             prev = cur
+        ids.extend([counter[0]] * (len(out) - start))
+        counter[0] += 1
     else:
         # MultiLineString / GeometryCollection — recurse into parts.
         for i in range(geom.GetGeometryCount()):
             child = geom.GetGeometryRef(i)
             if child is not None:
-                _collect_line_points(child, step_m, out)
+                _collect_line_points(child, step_m, out, ids, counter)
 
 
 def _find_output(out_dir, dem_path, suffix):

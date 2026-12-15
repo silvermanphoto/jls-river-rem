@@ -43,6 +43,15 @@ what the code can't tell you: locked decisions, invariants, gotchas, and git rul
 - **Verification loop:** after each change, load the plugin in QGIS 3.40, click the button over a
   real river (e.g. Snake River near Grand Teton), and confirm a styled REM appears — capture
   evidence, don't just assert success.
+- **Install:** QGIS loads the plugin through an absolute symlink,
+  `~/Library/Application Support/QGIS/QGIS3/profiles/default/python/plugins/river_rem` →
+  `<this folder>/river_rem`. Renaming or moving this folder breaks it (it did, 20-026 → 26-026;
+  re-pointed 2026-12-15 with `ln -sfn`). Re-point it after any move.
+- **River surface (0.1.17):** OSM rivers only when the view has any, streams only when it has
+  none, never canals; each line's sampled profile is forced to fall downstream (running
+  minimum) so bank or wall samples can't raise it; each REM stores its exact min/max so the
+  ramp's base stop never sits above 0 (December 2026 review, REM-03 and REM-04; pinned by
+  `tests/test_river_surface.py`).
 - **Open review findings:** see `river_rem code review v1.md` (2026-07 adversarial review,
   verdict FIX-FIRST) — M2 (Processing run off the main thread) is partly fixed in 0.1.16: the
   DEM → UTM warp no longer uses `processing.run`; `rem_engine.warp_to_utm` calls `gdal.Warp`

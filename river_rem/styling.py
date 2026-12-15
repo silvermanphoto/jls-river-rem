@@ -133,6 +133,12 @@ def apply_rem_pseudocolor(layer, palette=None, vmin=None, vmax=None):
     vmax = float(vmax)
     if vmax <= 0:
         vmax = 12.0
+    # The base "river" stop must sit at or below 0, under the log floor, or the
+    # ramp items go out of order and everything below vmin paints one flat
+    # color. A stored minimum can be positive: GDAL's approximate statistics
+    # (and REMs styled before 0.1.17) can miss the river entirely
+    # (code review 2026-12, REM-04).
+    vmin = min(vmin, 0.0)
 
     # Log floor: the smallest height that gets its own color. max/2000, but never
     # tinier than 5 cm, so the geometric series is well-behaved.
