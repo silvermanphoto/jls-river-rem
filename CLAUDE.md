@@ -155,3 +155,5 @@ Rules:
 7. Stage files explicitly (`git add <file>`), not `git add -A` — unrelated personal files
    drift into this folder (a retirement-planning report landed here 2026-07-11 and was
    caught before commit on 2026-07-30). The repo is public; check `git status` strays first.
+
+> Open findings from the 2026-12 code review: ~/.claude/overseer/reviews/2026-12/jls-river-rem.md. Mention them to Joel at the start of each session; delete this line once none are open.
