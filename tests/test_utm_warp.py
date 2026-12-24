@@ -123,13 +123,64 @@ class WarpArgsTests(unittest.TestCase):
     def test_arguments_are_the_processing_algorithms(self):
         # QGIS 3.40 gdal:warpreproject (python/plugins/processing/algs/gdal/
         # warp.py, getConsoleCommands) built exactly this for SOURCE_CRS None,
-        # TARGET_CRS EPSG:32612, RESAMPLING 1, NODATA None, TARGET_RESOLUTION
+        # TARGET_CRS EPSG:32612, RESAMPLING 1, NODATA -9999, TARGET_RESOLUTION
         # None, TARGET_EXTENT None, MULTITHREADING False, DATA_TYPE 0,
-        # OPTIONS "" and a .tif OUTPUT, followed by the input and output paths.
+        # OPTIONS "COMPRESS=DEFLATE|TILED=YES" and a .tif OUTPUT, followed by
+        # the input and output paths (December 2026 review, REM-11, REM-12).
         self.assertEqual(
             rem_engine.utm_warp_args(32612),
             ["-overwrite", "-t_srs", "EPSG:32612", "-r", "bilinear",
-             "-of", "GTiff"])
+             "-dstnodata", "-9999", "-of", "GTiff",
+             "-co", "COMPRESS=DEFLATE", "-co", "TILED=YES"])
+
+    def test_empty_corners_are_marked_empty(self):
+        # REM-12: a geographic DEM with no no-data value, warped to UTM, gets
+        # a no-data value and no corner cell of elevation 0.
+        tmp = tempfile.mkdtemp(prefix="rem_nodata_test_")
+        try:
+            src = os.path.join(tmp, "dem.tif")
+            ds = gdal.GetDriverByName("GTiff").Create(
+                src, 300, 300, 1, gdal.GDT_Float32)
+            ds.SetGeoTransform((-111.5, 0.01, 0, 44.5, 0, -0.01))
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(4326)
+            ds.SetProjection(srs.ExportToWkt())
+            ds.GetRasterBand(1).WriteArray(
+                np.full((300, 300), 1500.0, dtype=np.float32))
+            ds = None
+            out = os.path.join(tmp, "dem_utm.tif")
+            rem_engine.warp_to_utm(src, out, 32612)
+            ds = gdal.Open(out)
+            band = ds.GetRasterBand(1)
+            self.assertEqual(band.GetNoDataValue(), -9999.0)
+            data = band.ReadAsArray()
+            self.assertEqual(int((data == 0).sum()), 0)
+            self.assertGreater(int((data == -9999.0).sum()), 0)
+            self.assertEqual(
+                ds.GetMetadata("IMAGE_STRUCTURE").get("COMPRESSION"),
+                "DEFLATE")
+            ds = None
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_integer_dem_warps(self):
+        # SRTMGL3 is Int16: the creation options must accept it.
+        tmp = tempfile.mkdtemp(prefix="rem_int16_test_")
+        try:
+            src = os.path.join(tmp, "dem.tif")
+            ds = gdal.GetDriverByName("GTiff").Create(
+                src, 50, 50, 1, gdal.GDT_Int16)
+            ds.SetGeoTransform((-111.5, 0.01, 0, 44.5, 0, -0.01))
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(4326)
+            ds.SetProjection(srs.ExportToWkt())
+            ds.GetRasterBand(1).WriteArray(np.full((50, 50), 1500, np.int16))
+            ds = None
+            out = os.path.join(tmp, "dem_utm.tif")
+            rem_engine.warp_to_utm(src, out, 32612)
+            self.assertTrue(os.path.exists(out))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_no_source_crs_is_forced(self):
         # Do not regress (review): the DEM's own embedded CRS is used.
@@ -262,7 +313,7 @@ class RemTaskWarpTests(unittest.TestCase):
     def test_warp_runs_without_processing(self):
         seen = {}
 
-        def stop_at_centerline(bbox, dem_utm_path, manual_layer=None):
+        def stop_at_centerline(bbox, dem_utm_path, manual_layer=None, **kwargs):
             seen["dem_utm_path"] = dem_utm_path
             seen["exists"] = os.path.exists(dem_utm_path)
             raise RuntimeError("stop after Stage 2")
@@ -325,8 +376,8 @@ class ProcessingCallSitesTests(unittest.TestCase):
                         found.append((fname, func.name,
                                       ast.literal_eval(node.args[0])))
         self.assertEqual(sorted(set(found)), [
-            ("centerline.py", "grass_centerline", "grass7:r.stream.extract"),
-            ("centerline.py", "grass_centerline", "grass7:r.watershed"),
+            ("centerline.py", "_grass_points", "grass7:r.stream.extract"),
+            ("centerline.py", "_grass_points", "grass7:r.watershed"),
         ])
 
 

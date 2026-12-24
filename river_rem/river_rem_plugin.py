@@ -24,6 +24,9 @@ from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsProject,
+    QgsVectorFileWriter,
+    QgsVectorLayer,
+    QgsWkbTypes,
     Qgis,
 )
 
@@ -68,6 +71,9 @@ class RiverRemPlugin:
         self._action_style = None
         self._style_panel = None
         self._task = None
+        # True while a RemTask is queued or running: a second click is refused
+        # (December 2026 review, REM-08).
+        self._busy = False
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -157,6 +163,13 @@ class RiverRemPlugin:
 
     def run(self):
         """Read the canvas, validate, and launch the background REM task."""
+        if self._busy:
+            self._message(
+                "A River REM is already being built. Wait for it to finish.",
+                level=Qgis.Warning,
+            )
+            return
+
         api_key = get_api_key()
         if not api_key:
             # No key -> open settings and tell the user why, then stop.
@@ -220,13 +233,43 @@ class RiverRemPlugin:
             )
             return
 
+        # Outputs go beside the saved project. With no saved project there is
+        # nowhere sensible to write (the old fallback was QGIS's own plugins
+        # folder), so ask for a save (December 2026 review, REM-11).
+        if not self._output_base():
+            self._message(
+                "Save the QGIS project first: River REM writes its files to a "
+                "rem_outputs folder beside the project.",
+                level=Qgis.Warning,
+            )
+            return
+
+        # Optional manual centerline: the active line layer, only if the toggle
+        # is on. It must be a usable line layer, or the run stops and says so
+        # (December 2026 review, REM-10).
+        use_selected = get_use_selected_layer()
+        line_layer = None
+        if use_selected:
+            line_layer = self.iface.activeLayer()
+            problem = self._line_layer_problem(line_layer)
+            if problem:
+                self._message(problem, level=Qgis.Warning)
+                return
+
         # Output root: a per-run rem_outputs/<slug>_<timestamp>/ subfolder so we
         # never litter the user's project directory with bare dem.tif/REM files.
         out_root = self._run_output_dir(south, north, west, east)
 
-        # Optional manual centerline: the active line layer, only if the toggle is on.
-        use_selected = get_use_selected_layer()
-        manual_layer = self.iface.activeLayer() if use_selected else None
+        manual_layer = None
+        if line_layer is not None:
+            manual_layer, error = self._write_manual_centerline(line_layer, out_root)
+            if error:
+                try:
+                    os.rmdir(out_root)   # still empty: nothing was written
+                except OSError:
+                    pass
+                self._message(error, level=Qgis.Warning)
+                return
 
         # Build + launch the task. RemTask owns all heavy work and touches
         # layers/QgsProject only in finished() on the main thread.
@@ -243,7 +286,13 @@ class RiverRemPlugin:
         self._task = task
         # When the REM finishes loading, pop the live Style panel on the new layer.
         task.taskCompleted.connect(self.open_style_panel)
-        QgsApplication.taskManager().addTask(task)
+        # Clear the busy flag on either ending. The slot never touches the
+        # finished task: the task manager deletes it.
+        task.taskCompleted.connect(self._clear_busy)
+        task.taskTerminated.connect(self._clear_busy)
+        self._busy = True
+        if not QgsApplication.taskManager().addTask(task):
+            self._busy = False
 
         self._message(
             "Building River REM for the current view… (running in the background)",
@@ -252,13 +301,47 @@ class RiverRemPlugin:
 
     # -- helpers ---------------------------------------------------------------
 
+    def _clear_busy(self, *args):
+        self._busy = False
+        self._task = None
+
+    @staticmethod
+    def _line_layer_problem(layer):
+        """Why ``layer`` can't be the manual centerline, or None if it can."""
+        if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
+            return ("The setting to use your selected line layer is on, but "
+                    "the highlighted layer is not a line layer. Highlight the "
+                    "river line in the Layers panel, or turn the setting off.")
+        if layer.geometryType() != QgsWkbTypes.LineGeometry:
+            return ("The highlighted layer '%s' holds no lines. Highlight the "
+                    "river line layer, or turn the setting off." % layer.name())
+        if not layer.crs().isValid():
+            return ("The highlighted layer '%s' has no coordinate reference "
+                    "system. Set one in its properties and try again."
+                    % layer.name())
+        return None
+
+    @staticmethod
+    def _write_manual_centerline(layer, out_root):
+        """Write ``layer`` (its selected features when there is a selection,
+        unsaved edits included) to <out_root>/manual_centerline.gpkg on the
+        main thread. Returns (path, None) or (None, error message)."""
+        path = os.path.join(out_root, "manual_centerline.gpkg")
+        opts = QgsVectorFileWriter.SaveVectorOptions()
+        opts.driverName = "GPKG"
+        opts.layerName = "manual_centerline"
+        opts.onlySelectedFeatures = layer.selectedFeatureCount() > 0
+        result = QgsVectorFileWriter.writeAsVectorFormatV3(
+            layer, path, QgsProject.instance().transformContext(), opts)
+        if result[0] != QgsVectorFileWriter.NoError or not os.path.exists(path):
+            return None, ("Could not copy the layer '%s' for River REM: %s"
+                          % (layer.name(), result[1] or "unknown error"))
+        return path, None
+
     def _output_base(self):
-        """Base dir for rem_outputs/: the saved project's dir, else the package parent."""
-        project_path = QgsProject.instance().homePath()
-        if project_path:
-            return project_path
-        # Fall back to the project root that contains this package.
-        return os.path.dirname(_PLUGIN_DIR)
+        """Base dir for rem_outputs/: the saved project's dir, or None when the
+        project has never been saved."""
+        return QgsProject.instance().homePath() or None
 
     def _run_output_dir(self, south, north, west, east):
         """Create and return a per-run rem_outputs/<lat>_<lon>_<timestamp>/ folder.

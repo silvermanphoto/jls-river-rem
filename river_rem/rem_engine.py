@@ -17,9 +17,9 @@ Two code paths, with automatic fallback:
 The native path is the expected default on this machine: the only ``riverrem``
 on PyPI is a broken 0.0.1 relic (bare ``import gdal`` GDAL-2 imports, an
 unconditional ``import osmnx``, no ``centerline_shp`` parameter, a sub-1M-pixel
-crash, and a viz step that breaks on QGIS's seaborn 0.10). ``make_rem`` still
-*tries* the wrap path first so that a future, working RiverREM install is used
-automatically if present.
+crash, and a viz step that breaks on QGIS's seaborn 0.10). ``make_rem`` tries
+the wrap path only when a ``riverrem`` package is installed, so a future,
+working RiverREM install is used automatically if present.
 
 Public API (keep signatures stable — other modules call these):
     utm_epsg_for(lon, lat) -> int
@@ -79,9 +79,23 @@ def utm_warp_args(epsg):
     -r bilinear -of GTiff <in> <out>``. There is deliberately no ``-s_srs``:
     the DEM's own embedded CRS is used, so USGS1m (which arrives in a
     projected metre CRS) works. Do not add a hard-coded 4326 here.
+
+    Two additions since (December 2026 review): ``-dstnodata -9999``, so the
+    empty wedge-shaped corners of a reprojected geographic DEM are marked
+    empty even when the source carries no no-data value (without it GDAL
+    fills them with 0, which reads as ground at sea level; REM-12); and
+    DEFLATE compression with tiling, which shrank one run's 387 MB
+    uncompressed copy (REM-11). No predictor: PREDICTOR=3 rejects the
+    integer DEMs (SRTMGL3 is Int16).
     """
     return ["-overwrite", "-t_srs", "EPSG:%d" % int(epsg),
-            "-r", "bilinear", "-of", "GTiff"]
+            "-r", "bilinear", "-dstnodata", "%g" % UTM_NODATA,
+            "-of", "GTiff",
+            "-co", "COMPRESS=DEFLATE", "-co", "TILED=YES"]
+
+
+# Empty-cell value written by the UTM warp (REM-12).
+UTM_NODATA = -9999.0
 
 
 def warp_to_utm(src_path, dst_path, epsg):
@@ -143,6 +157,20 @@ def make_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
 
     _progress(1.0)
 
+    # Without a riverrem package, go straight to the native engine: the wrap
+    # path below would switch matplotlib's backend for the whole QGIS session
+    # (closing other plugins' figures) only to fail on the import (December
+    # 2026 review, REM-16).
+    import importlib.util
+    try:
+        has_riverrem = importlib.util.find_spec("riverrem") is not None
+    except (ImportError, ValueError):
+        has_riverrem = False
+    if not has_riverrem:
+        return native_rem(
+            dem_utm_path, centerline_shp, out_dir, progress_cb=progress_cb
+        )
+
     # ----- Path 1: wrap RiverREM -------------------------------------------- #
     try:
         # Force a headless matplotlib backend BEFORE riverrem (or anything it
@@ -200,16 +228,30 @@ def make_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
 # Tunable knobs — Joel iterates by number, so these are plain named constants,
 # not buried in calc() chains.
 #
-# Spacing (in DEM pixels) between samples taken along the centerline. ~5 px
-# gives dense coverage of the river surface without oversampling.
+# Where these differ from RiverREM. Checked 2026-12-24 against
+# riverrem/REMMaker.py at commit b6e81d6 (2025-04-16),
+# https://github.com/OpenTopography/RiverREM/blob/main/riverrem/REMMaker.py
+# (December 2026 review, REM-14). Any change to the values goes to Joel with
+# before-and-after pictures of one run.
+#
+# Spacing (in DEM pixels) between samples taken along the centerline: a fixed
+# spacing chosen for this plugin, with no outside source. RiverREM instead
+# spreads at most interp_pts = 1,000 samples over the whole river length, so
+# its spacing grows with the river. Here every 5 px, plus every vertex of the
+# line, is a sample.
 CENTERLINE_SAMPLE_STEP_PX = 5.0
 # k nearest centerline samples used in the IDW interpolation of river-surface
-# elevation. Matches RiverREM's default neighborhood feel.
+# elevation. A fixed value chosen for this plugin. RiverREM estimates k per
+# river (estimate_k: 2% of the sampled river pixels times 1 + 4*tanh(sinuosity
+# - 1), clamped to 5..100). With samples every 5 px, 20 neighbors span at most
+# about 100 px of river, so one bad sample (a bridge deck) weighs more here.
 IDW_K = 20
-# IDW power. Higher = more local; 1.0 is RiverREM's gentle default.
+# IDW power. 1.0 is RiverREM's own: its interp_river_elev weights by
+# 1 / distance ("IDW with power = 1").
 IDW_POWER = 1.0
-# Small epsilon added to distances so a query point coincident with a sample
-# doesn't divide by zero.
+# Small offset added to distances so a query point coincident with a sample
+# doesn't divide by zero. Plugin-specific. (RiverREM's eps = 0.1 is a different
+# thing: the error tolerance of its approximate KD-tree query.)
 IDW_EPS = 1e-6
 # Pixels per block of the native engine. Bounds peak memory: the DEM is read,
 # interpolated and written one row-block of about this many pixels at a time,

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from typing import Callable, List, Dict, Optional
 from urllib.parse import quote, quote_plus
 
@@ -43,6 +44,50 @@ _REQUEST_TIMEOUT = 300
 # tiles occasionally stream short (server closes early) with no HTTP error, which
 # left a partial GeoTIFF that rendered as only a band of the canvas.
 _MAX_DOWNLOAD_ATTEMPTS = 3
+# Pause before the 2nd and 3rd attempt (s), so a retry does not hit a struggling
+# server back to back (December 2026 review, REM-07).
+_RETRY_DELAYS_S = (5.0, 15.0)
+# Below this share of cells holding data, a USGS download is reported as
+# partial coverage (a border river, or open water). It is still used: on the
+# Louisiana coast a 1 m download held data in 91.5% of the view, the rest
+# open water, and a coarser USGS tier or the global surface model would not
+# have been better (December 2026 review, REM-13).
+PARTIAL_COVERAGE_SHARE = 0.98
+
+
+class DownloadAbort(RuntimeError):
+    """A failure that no other dataset would avoid: the rate limit, no network,
+    or a rejected key. The caller stops walking the candidate list (December
+    2026 review, REM-07) instead of spending more requests."""
+
+
+def _sleep(seconds):
+    """time.sleep, as a module function so tests can skip the pauses."""
+    time.sleep(seconds)
+
+
+def valid_share(path: str) -> Optional[float]:
+    """Share (0..1) of band 1's cells that hold data, read from a decimated
+    overview of at most about 512 x 512 cells; None if it cannot be read."""
+    try:
+        import numpy as np
+        from osgeo import gdal
+        ds = gdal.Open(path)
+        if ds is None:
+            return None
+        band = ds.GetRasterBand(1)
+        nx, ny = ds.RasterXSize, ds.RasterYSize
+        step = max(1, max(nx, ny) // 512)
+        arr = band.ReadAsArray(buf_xsize=max(1, nx // step),
+                               buf_ysize=max(1, ny // step)).astype("float64")
+        nodata = band.GetNoDataValue()
+        ds = None
+        valid = np.isfinite(arr)
+        if nodata is not None:
+            valid &= arr != nodata
+        return float(valid.mean()) if valid.size else None
+    except Exception:
+        return None
 
 
 def _geotiff_reads_fully(path: str) -> bool:
@@ -243,12 +288,21 @@ def download_dem(candidate: Dict, bbox, api_key: str, out_path: str,
     # errors raise immediately (no point retrying those).
     last_transient = None
     for attempt in range(1, _MAX_DOWNLOAD_ATTEMPTS + 1):
+        if attempt > 1:
+            _sleep(_RETRY_DELAYS_S[min(attempt - 2, len(_RETRY_DELAYS_S) - 1)])
         try:
             _stream_one(url, params, out_path, label, progress_cb)
         except _TruncatedDownload as exc:
             last_transient = exc
             continue
         return out_path
+    if isinstance(last_transient, _NoConnection):
+        # Every attempt failed before any reply: the network or the server is
+        # down, and the next dataset is on the same server (REM-07).
+        raise DownloadAbort(
+            f"Could not reach OpenTopography for {label} after "
+            f"{_MAX_DOWNLOAD_ATTEMPTS} attempts ({last_transient}). Check the "
+            f"internet connection and try again.")
     raise RuntimeError(
         f"{label}: download kept arriving truncated after "
         f"{_MAX_DOWNLOAD_ATTEMPTS} attempts ({last_transient}). "
@@ -258,6 +312,11 @@ def download_dem(candidate: Dict, bbox, api_key: str, out_path: str,
 
 class _TruncatedDownload(Exception):
     """Internal: a download that streamed short / unreadable (retryable)."""
+
+
+class _NoConnection(_TruncatedDownload):
+    """Internal: no reply at all (no network, DNS, refused, TLS); retryable,
+    and if every attempt ends this way the walk over datasets stops."""
 
 
 def _stream_one(url, params, out_path, label, progress_cb):
@@ -275,7 +334,7 @@ def _stream_one(url, params, out_path, label, progress_cb):
         resp = requests.get(url, params=params, stream=True,
                             timeout=_REQUEST_TIMEOUT)
     except requests.RequestException as exc:
-        raise _TruncatedDownload(
+        raise _NoConnection(
             f"network error: {scrub_key(exc, api_key)}") from None
 
     safe_url = _redact(resp.url) if resp is not None else _redact(url)
@@ -360,10 +419,14 @@ def _stream_one(url, params, out_path, label, progress_cb):
                         # bytes so the bar moves instead of sitting frozen.
                         progress_cb(100.0 * (1.0 - math.exp(
                             -written / (60.0 * 1024 * 1024))))
+    except requests.RequestException:
+        # Must come before OSError, which requests' exceptions subclass: a
+        # connection dropped mid-stream is transient and retried, not a disk
+        # error (December 2026 review, REM-06). Its text can quote the request
+        # URL, so it is not included or chained.
+        raise _TruncatedDownload(
+            f"connection dropped after {written} bytes for {label}") from None
     except OSError as exc:
-        # requests' stream errors are OSErrors too, and their text can quote
-        # the request URL.
-        resp.close()
         raise RuntimeError(
             f"Failed writing DEM {label} to {out_path}: "
             f"{scrub_key(exc, api_key)}"

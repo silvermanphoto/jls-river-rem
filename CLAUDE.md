@@ -52,6 +52,14 @@ what the code can't tell you: locked decisions, invariants, gotchas, and git rul
   minimum) so bank or wall samples can't raise it; each REM stores its exact min/max so the
   ramp's base stop never sits above 0 (December 2026 review, REM-03 and REM-04; pinned by
   `tests/test_river_surface.py`).
+- **Failure handling (0.1.18):** a 429, no network, or a 401/403 on any tier but USGS1m stops
+  the dataset walk; dropped streams retry after 5 s and 15 s; a second click is refused while
+  a run is in flight; the selected-line setting copies the layer to `manual_centerline.gpkg` on
+  the main thread or stops with a message; the result names the centerline used and warns on
+  partial USGS coverage (under 98%, still used: coastal 1 m views hold open water); the raw
+  `dem.tif`, failed run folders and GRASS temp folders are removed; the UTM warp writes
+  no-data -9999, DEFLATE. December 2026 review, REM-06 to REM-16; pinned by
+  `tests/test_failure_modes.py`.
 - **Open review findings:** see `river_rem code review v1.md` (2026-07 adversarial review,
   verdict FIX-FIRST) — M2 (Processing run off the main thread) is partly fixed in 0.1.16: the
   DEM → UTM warp no longer uses `processing.run`; `rem_engine.warp_to_utm` calls `gdal.Warp`

@@ -22,7 +22,9 @@ layer-adding + styling + message-bar reporting happens in finished(), which
 the task manager calls back on the main thread.
 """
 
+import glob
 import os
+import shutil
 import traceback
 
 from qgis.PyQt.QtCore import QCoreApplication
@@ -42,6 +44,12 @@ from . import styling
 
 MESSAGE_CATEGORY = "RiverREM"
 
+_CENTERLINE_LABELS = {
+    "manual": "your selected layer",
+    "osm": "OpenStreetMap",
+    "grass": "GRASS stream network",
+}
+
 
 def _skip_reason(exc):
     """A terse reason a DEM candidate was skipped, for the message bar."""
@@ -58,6 +66,42 @@ def _skip_reason(exc):
     return "unavailable"
 
 
+def _status_of(exc):
+    return getattr(getattr(exc, "response", None), "status_code", None)
+
+
+def _stop_reason(exc, cand):
+    """The message to stop the dataset walk with, or None to try the next one.
+
+    A rate limit or a network failure is not something a coarser dataset
+    avoids, and a rejected key fails on every tier; walking on only spends
+    more of the daily quota (December 2026 review, REM-07). A 401/403 is
+    passed over only on USGS1m, the one tier gated to academic keys.
+    """
+    if isinstance(exc, dem_selector.DownloadAbort):
+        return str(exc)
+    status = _status_of(exc)
+    if status == 429:
+        return ("OpenTopography's rate limit was reached (HTTP 429). Wait, "
+                "or try again tomorrow; no further datasets were requested.")
+    if status in (401, 403) and cand.get("value") != "USGS1m":
+        return ("OpenTopography rejected the API key for %s (HTTP %s). Check "
+                "the key in River REM Settings." % (cand.get("value"), status))
+    return None
+
+
+def _discard_failed_run(out_root):
+    """Remove a run folder that holds no REM, so failed or canceled runs leave
+    nothing behind (December 2026 review, REM-11). The folder is this run's
+    own, made by the plugin for it; a folder with a REM is never touched."""
+    try:
+        if out_root and os.path.isdir(out_root) \
+                and not glob.glob(os.path.join(out_root, "*_REM.tif")):
+            shutil.rmtree(out_root, ignore_errors=True)
+    except Exception:
+        pass
+
+
 class RemTask(QgsTask):
     """Runs DEM download -> UTM warp -> centerline -> REM in the background."""
 
@@ -67,9 +111,11 @@ class RemTask(QgsTask):
         api_key: OpenTopography API key (passed as a query param downstream).
         out_root: project-level rem_outputs/<slug>_<timestamp>/ folder for this run.
         use_selected_layer: bool — if True, prefer the user's selected line layer.
-        manual_layer: the QgsVectorLayer to use as the manual centerline, or None.
-            (Captured on the MAIN thread before the task starts — we only read
-            its source path inside run(), never touch the live object.)
+        manual_layer: path to the manual centerline file, or None. The plugin
+            writes the chosen line layer (its selected features when there is
+            a selection) to <run folder>/manual_centerline.gpkg on the MAIN
+            thread before the task starts, so run() reads a plain file and
+            never a live layer (December 2026 review, REM-10).
         """
         super().__init__("Generate River REM", QgsTask.CanCancel)
 
@@ -78,19 +124,9 @@ class RemTask(QgsTask):
         self.out_root = out_root
         self.use_selected_layer = use_selected_layer
 
-        # Resolve the manual layer to a plain shapefile path NOW (main thread,
-        # in __init__) so run() never has to read a live QgsMapLayer. If the
-        # selected layer isn't a usable file-based line source, we drop it.
         self.manual_centerline_path = None
-        if use_selected_layer and manual_layer is not None:
-            try:
-                src = manual_layer.source()
-                # source() can carry "|layername=..." etc.; strip to the file.
-                path = src.split("|")[0]
-                if path and os.path.exists(path):
-                    self.manual_centerline_path = path
-            except Exception:
-                self.manual_centerline_path = None
+        if use_selected_layer and isinstance(manual_layer, str) and manual_layer:
+            self.manual_centerline_path = manual_layer
 
         self.results = None   # dict on success (see below)
         self.exc = None       # str traceback on failure
@@ -156,6 +192,12 @@ class RemTask(QgsTask):
                     # Scrub the API key again here, whatever raised (review M1).
                     errors.append("%s: %s" % (
                         label, dem_selector.scrub_key(e, self.api_key)))
+                    stop = _stop_reason(e, cand)
+                    if stop:
+                        raise RuntimeError(
+                            "DEM download stopped:\n  " + "\n  ".join(errors)
+                            + "\n" + dem_selector.scrub_key(stop, self.api_key)
+                        ) from None
                     skipped.append("%s (%s)" % (
                         cand.get("value", "?"), _skip_reason(e)))
                     continue
@@ -164,6 +206,13 @@ class RemTask(QgsTask):
                 raise RuntimeError(
                     "All DEM candidates failed:\n  " + "\n  ".join(errors)
                 )
+
+            # A USGS download can be valid yet cover only part of the view (a
+            # border river, open water). It is kept, and the share is reported
+            # in the result message (December 2026 review, REM-13).
+            coverage = None
+            if chosen.get("endpoint") == dem_selector.USGSDEM_ENDPOINT:
+                coverage = dem_selector.valid_share(dem_path)
 
             self.setProgress(35.0)
             if self.isCanceled():
@@ -190,6 +239,13 @@ class RemTask(QgsTask):
                     % dem_selector.scrub_key(e, self.api_key)) from None
             if not os.path.exists(dem_utm_path):
                 raise RuntimeError("DEM reprojection to UTM failed (no output).")
+            # The raw download is not used after the warp; dem_utm.tif is kept
+            # for the hillshade and the Style panel (December 2026 review,
+            # REM-11).
+            try:
+                os.remove(dem_path)
+            except OSError:
+                pass
 
             self.setProgress(50.0)
             if self.isCanceled():
@@ -198,23 +254,30 @@ class RemTask(QgsTask):
             # ---- Stage 3: river centerline ----------------------------------
             manual_layer = None
             if self.manual_centerline_path:
-                # Re-open the file as a throwaway vector layer for centerline
-                # logic. This is a NEW layer object (not added to the project),
-                # so it's safe to construct off the main thread.
+                # The file the plugin wrote from the chosen layer. The user
+                # asked for it, so an unusable file stops the run rather than
+                # quietly using OpenStreetMap (December 2026 review, REM-10).
                 manual_layer = QgsVectorLayer(
                     self.manual_centerline_path, "manual_centerline", "ogr"
                 )
-                if not manual_layer.isValid():
-                    manual_layer = None
+                if not manual_layer.isValid() \
+                        or not os.path.exists(self.manual_centerline_path):
+                    raise RuntimeError(
+                        "The selected centerline layer could not be read "
+                        "back from %s." % self.manual_centerline_path)
+                # Pass the plain path: get_centerline reads files only.
+                manual_layer = self.manual_centerline_path
 
             # Known risk (code review v1, M2): when there is no manual layer
             # and Overpass finds no waterway, get_centerline falls back to
             # GRASS through processing.run, still on this worker thread. See
             # centerline.grass_centerline before changing this.
+            centerline_info = {}
             centerline_shp = centerline_mod.get_centerline(
                 (south, north, west, east),
                 dem_utm_path,
                 manual_layer=manual_layer,
+                info=centerline_info,
             )
             if not centerline_shp or not os.path.exists(centerline_shp):
                 raise RuntimeError(
@@ -250,6 +313,10 @@ class RemTask(QgsTask):
                 "engine": rem_out.get("engine", "unknown"),
                 "out_dir": self.out_root,
                 "skipped": skipped,   # higher-res datasets that were unavailable
+                "coverage": coverage,  # share of the USGS DEM holding data
+                # Which centerline set the river surface (REM-09).
+                "centerline": centerline_info.get("source"),
+                "overpass_failure": centerline_info.get("overpass_failure"),
             }
             return True
 
@@ -260,6 +327,32 @@ class RemTask(QgsTask):
             self.exc = dem_selector.scrub_key(
                 traceback.format_exc(), self.api_key)
             return False
+
+    def success_message(self):
+        """(text, is_warning) for the message bar after a successful run."""
+        r = self.results or {}
+        dsm_note = " (DSM)" if r.get("is_dsm") else ""
+        res = r.get("res_m")
+        res_txt = ("%s m" % res) if res is not None else "?"
+        msg = "Used %s @ %s%s via %s" % (
+            r.get("dataset", "?"), res_txt, dsm_note, r.get("engine", "?"))
+        warn = False
+        source = r.get("centerline")
+        if source:
+            msg += ", centerline: %s" % _CENTERLINE_LABELS.get(source, source)
+            if source == "grass" and r.get("overpass_failure"):
+                msg += " (OpenStreetMap failed: %s)" % r["overpass_failure"]
+                warn = True
+        coverage = r.get("coverage")
+        if coverage is not None and coverage < dem_selector.PARTIAL_COVERAGE_SHARE:
+            msg += " — elevation data covers only %.0f%% of the view" % (
+                100.0 * coverage)
+            warn = True
+        skipped = r.get("skipped") or []
+        if skipped:
+            msg += " — skipped higher-res: " + ", ".join(skipped)
+            warn = True
+        return msg, warn
 
     # -- callback (MAIN thread) ----------------------------------------------
 
@@ -280,26 +373,16 @@ class RemTask(QgsTask):
                 # Don't let a styling hiccup swallow the success message.
                 pass
 
-            dsm_note = " (DSM)" if self.results.get("is_dsm") else ""
-            res = self.results.get("res_m")
-            res_txt = ("%s m" % res) if res is not None else "?"
-            msg = "Used %s @ %s%s via %s" % (
-                self.results.get("dataset", "?"),
-                res_txt,
-                dsm_note,
-                self.results.get("engine", "?"),
-            )
-            skipped = self.results.get("skipped") or []
-            if skipped:
-                msg += " — skipped higher-res: " + ", ".join(skipped)
-            level = Qgis.Warning if skipped else Qgis.Info
+            msg, warn = self.success_message()
+            level = Qgis.Warning if warn else Qgis.Info
             if iface is not None:
                 iface.messageBar().pushMessage(
                     "River REM", msg, level=level, duration=14
                 )
             return
 
-        # Failure / cancellation path.
+        # Failure / cancellation path. A run folder with no REM is removed.
+        _discard_failed_run(self.out_root)
         if self.isCanceled():
             detail = "Canceled before completion."
         else:

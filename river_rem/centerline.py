@@ -20,6 +20,7 @@ processing). No osmnx, no cmocean.
 """
 
 import os
+import shutil
 import tempfile
 
 import requests
@@ -58,18 +59,28 @@ GRASS_MIN_THRESHOLD_CELLS = 50
 # ---------------------------------------------------------------------------
 # OSM / Overpass provider
 # ---------------------------------------------------------------------------
-def overpass_centerline(s, n, w, e, out_shp):
+def overpass_centerline(s, n, w, e, out_shp, status=None):
     """Query Overpass for waterway lines in the bbox; write them to an ESRI
     Shapefile of LineStrings in EPSG:4326, clipped to the bbox.
 
     Args:
         s, n, w, e: south, north, west, east in EPSG:4326 degrees.
         out_shp: output ``.shp`` path.
+        status: optional dict. When the query itself fails (network, HTTP
+            error, a body that is not JSON, or Overpass's own ``remark`` that
+            it stopped early), ``status["failure"]`` gets a short reason, so
+            a failure is not mistaken for "no waterways here" (December 2026
+            review, REM-09).
 
     Returns:
         The ``out_shp`` path on success, or ``None`` if Overpass returned no
         usable waterway geometry (so the orchestrator can fall through).
     """
+    def _fail(reason):
+        if status is not None:
+            status["failure"] = reason
+        return None
+
     # Overpass bbox order is (south, west, north, east).
     query = (
         "[out:json][timeout:{t}];"
@@ -84,12 +95,23 @@ def overpass_centerline(s, n, w, e, out_shp):
         )
         resp.raise_for_status()
         payload = resp.json()
-    except (requests.RequestException, ValueError):
-        # Network error, HTTP error, or non-JSON body -> treat as "no data" and
-        # let the orchestrator fall through to GRASS.
-        return None
+    except requests.Timeout:
+        return _fail("timed out")
+    except requests.HTTPError as exc:
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+        return _fail("HTTP %s" % code)
+    except requests.RequestException:
+        return _fail("no connection")
+    except ValueError:
+        return _fail("reply was not JSON")
 
+    if not isinstance(payload, dict):
+        return _fail("reply was not JSON")
     elements = payload.get("elements") or []
+    if payload.get("remark") and not elements:
+        # Overpass answers 200 with a remark and no elements when its own
+        # time or memory limit stops the query: a failure, not an empty view.
+        return _fail("server stopped early")
 
     # Collect way geometries as lists of (lon, lat) vertices, clipped to bbox,
     # grouped by waterway tag. "out geom" inlines each way's node coordinates
@@ -290,11 +312,21 @@ def grass_centerline(dem_utm_path, out_shp):
     if not dem_utm_path or not os.path.isfile(dem_utm_path):
         return None
 
+    # The temp folder holds a flow-accumulation raster the size of the DEM; it
+    # is removed whatever happens (December 2026 review, REM-11).
+    tmp_dir = tempfile.mkdtemp(prefix="riverrem_grass_")
+    try:
+        return _grass_points(processing, dem_utm_path, out_shp, tmp_dir)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _grass_points(processing, dem_utm_path, out_shp, tmp_dir):
+    """The body of grass_centerline, inside its temp folder."""
     # processing.run below is on the worker thread: known risk, see docstring.
     try:
         threshold = _grass_threshold_for_dem(dem_utm_path)
 
-        tmp_dir = tempfile.mkdtemp(prefix="riverrem_grass_")
         accum_tif = os.path.join(tmp_dir, "accum.tif")
         stream_tif = os.path.join(tmp_dir, "streams.tif")
 
@@ -558,7 +590,7 @@ def _ensure_dem_crs(centerline_shp, dem_path, out_shp):
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
-def get_centerline(bbox4326, dem_utm_path, manual_layer=None):
+def get_centerline(bbox4326, dem_utm_path, manual_layer=None, info=None):
     """Resolve a river centerline shapefile, trying providers in priority order:
 
         manual override  ->  OSM/Overpass  ->  DEM-derived/GRASS
@@ -569,6 +601,10 @@ def get_centerline(bbox4326, dem_utm_path, manual_layer=None):
             fallback, and for placing the output shapefiles).
         manual_layer: optional. A user-selected line layer to use directly.
             May be a QgsVectorLayer (we read its ``source()``) or a path string.
+        info: optional dict, filled with ``source`` ("manual", "osm" or
+            "grass") and, when Overpass failed, ``overpass_failure`` (a short
+            reason), so the result can say which centerline set the river
+            surface (December 2026 review, REM-09).
 
     Returns:
         Path to a centerline shapefile (LineString geometry).
@@ -582,6 +618,8 @@ def get_centerline(bbox4326, dem_utm_path, manual_layer=None):
     out_dir = os.path.dirname(dem_utm_path) if dem_utm_path else tempfile.gettempdir()
 
     raw = None
+    if info is None:
+        info = {}
 
     # 1) Manual override (settings toggle handled by the caller — if a layer is
     #    handed in, use it directly).
@@ -589,16 +627,23 @@ def get_centerline(bbox4326, dem_utm_path, manual_layer=None):
         manual_path = _manual_layer_path(manual_layer)
         if manual_path and os.path.exists(manual_path):
             raw = manual_path
+            info["source"] = "manual"
         # A manual layer that resolves to no usable path falls through to OSM so
         # the run still has a chance to succeed.
 
     # 2) OSM via our own Overpass query (writes EPSG:4326).
     if raw is None:
         osm_shp = os.path.join(out_dir, "centerline.shp")
+        status = {}
         try:
-            raw = overpass_centerline(s, n, w, e, osm_shp)
+            raw = overpass_centerline(s, n, w, e, osm_shp, status=status)
         except Exception:
             raw = None
+            status.setdefault("failure", "error")
+        if raw is not None:
+            info["source"] = "osm"
+        elif status.get("failure"):
+            info["overpass_failure"] = status["failure"]
 
     # 3) DEM-derived (GRASS hydrology — already in the DEM's CRS).
     if raw is None:
@@ -607,8 +652,16 @@ def get_centerline(bbox4326, dem_utm_path, manual_layer=None):
             raw = grass_centerline(dem_utm_path, grass_shp)
         except Exception:
             raw = None
+        if raw is not None:
+            info["source"] = "grass"
 
     if raw is None:
+        if info.get("overpass_failure"):
+            raise RuntimeError(
+                "Could not obtain a river centerline: OpenStreetMap's Overpass "
+                "server failed (%s) and the DEM-derived (GRASS) fallback "
+                "failed. Try again in a few minutes, or supply a manual "
+                "centerline layer in settings." % info["overpass_failure"])
         raise RuntimeError(
             "Could not obtain a river centerline: Overpass returned no waterways "
             "and the DEM-derived (GRASS) fallback failed. Try a view that contains "

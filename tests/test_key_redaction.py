@@ -130,6 +130,10 @@ class DownloadDemTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="rem_key_test_")
         self.out = os.path.join(self.tmp, "dem.tif")
+        # No real pauses between retries in tests.
+        self._nosleep = mock.patch.object(dem_selector, "_sleep", lambda s: None)
+        self._nosleep.start()
+        self.addCleanup(self._nosleep.stop)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -187,8 +191,9 @@ class DownloadDemTests(unittest.TestCase):
                 " (Caused by NewConnectionError('Failed to establish a new "
                 "connection'))")
         exc = self._download_raises(fail)
-        self.assertIsInstance(exc, RuntimeError)
-        self.assertIn("truncated after", str(exc))
+        # No reply on any attempt: the walk over datasets stops (REM-07).
+        self.assertIsInstance(exc, dem_selector.DownloadAbort)
+        self.assertIn("Could not reach OpenTopography", str(exc))
         self.assertIn("API_Key=***", str(exc))
         self.assertKeyFree(exc)
 
@@ -199,8 +204,10 @@ class DownloadDemTests(unittest.TestCase):
                 chunk_error=requests.exceptions.ChunkedEncodingError(
                     "Connection broken while reading " + _echoed_url()))
         exc = self._download_raises(respond)
+        # A dropped stream is retried, not reported as a disk error (REM-06).
         self.assertIsInstance(exc, RuntimeError)
-        self.assertIn("Failed writing DEM", str(exc))
+        self.assertNotIn("Failed writing", str(exc))
+        self.assertIn("connection dropped", str(exc))
         self.assertKeyFree(exc)
 
 

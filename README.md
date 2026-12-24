@@ -18,6 +18,11 @@ This fork wraps that idea in a QGIS toolbar button: zoom the map to any river on
 Earth, click once, and get a styled **Relative Elevation Model** — no data hunting,
 no preprocessing, no pip installs.
 
+The plugin does not use RiverREM's sampling scheme quoted above. It computes the
+river surface with its own engine: samples at a fixed spacing of 5 pixels along the
+centerline and a fixed 20 nearest samples per pixel, weighted by inverse distance
+(power 1, as in RiverREM). RiverREM scales both with river length and sinuosity.
+
 A REM (also called a detrended DEM) re-references every pixel of a digital elevation
 model to the local river water surface instead of sea level. The result makes
 floodplains, meander scars, oxbows, and centuries of channel migration leap out of
@@ -120,8 +125,10 @@ tests/
   test_key_redaction.py the API key never reaches an error message or log line
 ```
 
-Per-run outputs land in `rem_outputs/<slug>_<timestamp>/` under the project root
-(raw DEM, UTM DEM, centerline shapefile, the REM GeoTIFF). These are gitignored.
+Per-run outputs land in `rem_outputs/<slug>_<timestamp>/` beside the saved QGIS
+project (the compressed UTM DEM, centerline shapefile, the REM GeoTIFF and its
+hillshade); the plugin asks you to save the project first. The raw download is
+deleted after reprojection, and a failed or canceled run leaves no folder.
 
 ## Author
 
