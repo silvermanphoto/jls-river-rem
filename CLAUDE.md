@@ -164,4 +164,4 @@ Rules:
    drift into this folder (a retirement-planning report landed here 2026-07-11 and was
    caught before commit on 2026-07-30). The repo is public; check `git status` strays first.
 
-> Open findings from the 2026-12 code review: ~/.claude/overseer/reviews/2026-12/jls-river-rem.md. Mention them to Joel at the start of each session; delete this line once none are open.
+> Open review findings: ~/.claude/overseer/reviews/2026-12/jls-river-rem.md. Read this when the task touches the code they cover, or when Joel asks what is open. Do not raise them otherwise. Delete this line once none are open.
