@@ -111,8 +111,8 @@ def _whole_grid_reference(dem_path, centerline_shp):
     xy, rows, cols, ids = xy[keep], rows[keep], cols[keep], ids[keep]
     keep = valid[rows, cols]
     xy, rows, cols, ids = xy[keep], rows[keep], cols[keep], ids[keep]
-    # The river surface only falls downstream along each line (REM-03).
-    z = rem_engine._monotonic_profiles(dem[rows, cols], ids)
+    # Each line's profile is a running median (REM-03, REM-201).
+    z = rem_engine._smooth_profiles(dem[rows, cols], ids)
 
     tree = cKDTree(xy)
     k = int(min(rem_engine.IDW_K, xy.shape[0]))

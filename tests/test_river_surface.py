@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """Tests for which waterways set the river surface, and how (code review
-2026-12, REM-03), and for the exact statistics written with each REM (REM-04).
+2026-12, REM-03, REM-201), and for the exact statistics written with each REM (REM-04).
 
   * The Overpass query keeps rivers when the view has any, streams only when
     it has none, and never canals.
-  * Each line's sampled profile can only fall downstream, so a sample on a
-    bank or canyon wall cannot raise the river surface.
+  * Each line's sampled profile is a running median, so a sample on a bank or
+    canyon wall cannot raise the river surface, and a pit or a low stretch
+    cannot lower it for the rest of the line.
   * A second waterway on a bench 60 m above the river no longer marks the
     ground below the bench as more than 10 m under water.
   * native_rem stores the REM's exact minimum and maximum.
@@ -154,24 +155,28 @@ class RiverSurfaceTests(unittest.TestCase):
     def test_query_never_asks_for_canals(self):
         self.assertNotIn("canal", centerline.WATERWAY_REGEX)
 
-    # --- downstream profile ----------------------------------------------
+    # --- profile along the line -------------------------------------------
 
-    def test_profile_only_falls_downstream(self):
-        z = np.array([10, 9, 60, 8, 7, 50, 6], dtype="float32")
+    def test_profile_drops_short_spikes_and_pits(self):
+        truth = np.linspace(20.0, 10.0, 101).astype("float32")
+        z = truth.copy()
+        z[30:33] += 50.0
+        z[60:63] -= 8.0
         ids = np.zeros(z.size, dtype="int64")
-        got = rem_engine._monotonic_profiles(z, ids)
-        self.assertEqual(got.tolist(), [10, 9, 9, 8, 7, 7, 6])
+        got = rem_engine._smooth_profiles(z, ids)
+        self.assertLess(float(np.abs(got - truth).max()), 0.35)
 
-    def test_profile_drawn_upstream_is_reversed(self):
-        z = np.array([6, 50, 7, 8, 60, 9, 10], dtype="float32")
+    def test_profile_does_not_depend_on_drawing_direction(self):
+        z = np.linspace(20.0, 10.0, 101).astype("float32")
+        z[30:33] += 50.0
         ids = np.zeros(z.size, dtype="int64")
-        got = rem_engine._monotonic_profiles(z, ids)
-        self.assertEqual(got.tolist(), [6, 7, 7, 8, 9, 9, 10])
+        self.assertEqual(rem_engine._smooth_profiles(z[::-1], ids).tolist(),
+                         rem_engine._smooth_profiles(z, ids)[::-1].tolist())
 
     def test_points_are_left_alone(self):
         z = np.array([5, 50, 4], dtype="float32")
         ids = np.array([-1, -1, -1], dtype="int64")
-        self.assertEqual(rem_engine._monotonic_profiles(z, ids).tolist(),
+        self.assertEqual(rem_engine._smooth_profiles(z, ids).tolist(),
                          [5, 50, 4])
 
     # --- whole engine ----------------------------------------------------
@@ -205,6 +210,33 @@ class RiverSurfaceTests(unittest.TestCase):
                                    reverse=reverse)
                 self.assertLess(float((rem < -10).mean()), 0.005)
                 self.assertGreater(float(rem.min()), -1.0)
+
+    def test_a_hole_does_not_lower_the_river_downstream(self):
+        dem = _terrain()
+        # An 8 m deep, 11 m wide hole under the line, upstream of the middle.
+        dem[RIVER_ROW - 5:RIVER_ROW + 6, 100:111] -= 8.0
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                rem, _ = self._run("hole_%s" % reverse, dem, [RIVER_ROW],
+                                   reverse=reverse)
+                river = np.abs(np.asarray(rem[RIVER_ROW]))
+                self.assertLess(float(river[111:].max()), 0.2)
+                self.assertLess(float(river[:100].max()), 0.2)
+
+    def test_a_long_low_stretch_stays_local(self):
+        dem = _terrain()
+        # Two elevation surveys: the river reads 5 m low from column 80 to
+        # 239, longer than the median's window, then right again.
+        dem[:, 80:240] -= 5.0
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                rem, _ = self._run("low_%s" % reverse, dem, [RIVER_ROW],
+                                   reverse=reverse)
+                river = np.abs(np.asarray(rem[RIVER_ROW]))
+                self.assertLess(float(np.median(river[260:])), 0.2)
+                # Just after the step the window still holds low samples, so
+                # the median leans low by up to 0.4 m there.
+                self.assertLess(float(river[300:].max()), 0.5)
 
     def test_exact_statistics_are_stored(self):
         rem, stats = self._run("stats", _terrain(), [RIVER_ROW])

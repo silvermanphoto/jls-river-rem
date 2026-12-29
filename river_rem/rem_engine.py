@@ -346,9 +346,9 @@ def native_rem(dem_utm_path, centerline_shp, out_dir, progress_cb=None):
     s_xy = s_xy[on_valid]
     sample_z = sample_z[on_valid]
     s_line = s_line[on_valid]
-    # A water surface only falls downstream: a raw DEM cell under a line that
-    # sits on a bank or canyon wall must not raise the river surface there.
-    sample_z = _monotonic_profiles(sample_z, s_line)
+    # A raw DEM cell under a line that sits on a bank, a canyon wall or a pit
+    # must not set the river surface there.
+    sample_z = _smooth_profiles(sample_z, s_line)
 
     if s_xy.shape[0] == 0:
         ds = None
@@ -535,32 +535,30 @@ def _kdtree_query(tree, query_xy, k):
     return tree.query(query_xy, k=k)
 
 
-def _monotonic_profiles(z, line_ids):
-    """Make the elevation profile of each line fall monotonically downstream.
+def _smooth_profiles(z, line_ids, half=20):
+    """Running median along each line, over ``half`` samples either side.
 
-    Samples of one line arrive in drawing order. OpenStreetMap draws waterways
-    downstream; a hand-drawn line may run either way, so each line's direction
-    is taken from its own samples (the median of its first quarter against
-    the median of its last quarter), and each sample is replaced by the
-    running minimum from the upstream end. Samples with a negative id (GRASS
+    Samples of one line arrive in drawing order; the median does not depend
+    on which way the line was drawn. A bank, wall or pit shorter than about
+    ``half`` samples (100 m on 1 m data) is rejected; a longer one stays, but
+    only where it lies, so it cannot set the river level for the rest of the
+    line, as the running minimum used before 0.1.19 did. It is weaker near the
+    ends of a line, where the window shrinks. Samples with a negative id (GRASS
     channel points, which have no order) are left as they are.
-    (Code review 2026-12, REM-03.)
+    (Code review 2026-12, REM-03 and REM-201.)
     """
-    z = np.asarray(z, dtype="float32").copy()
+    z = np.asarray(z, dtype="float32")
+    out = z.copy()
     for lid in np.unique(line_ids):
         if lid < 0:
             continue
         idx = np.flatnonzero(line_ids == lid)
-        if idx.size < 2:
-            continue
         prof = z[idx]
-        q = max(1, idx.size // 4)
-        if np.median(prof[-q:]) > np.median(prof[:q]):
-            # Drawn upstream: run the minimum from the far end.
-            z[idx] = np.minimum.accumulate(prof[::-1])[::-1]
-        else:
-            z[idx] = np.minimum.accumulate(prof)
-    return z
+        n = idx.size
+        for j in range(n):
+            h = min(half, max(2, min(j, n - 1 - j)))
+            out[idx[j]] = np.median(prof[max(0, j - h):j + h + 1])
+    return out
 
 
 def _densify_centerline(centerline_shp, step_m, with_line_ids=False):
