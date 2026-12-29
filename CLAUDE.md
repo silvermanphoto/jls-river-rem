@@ -47,13 +47,14 @@ what the code can't tell you: locked decisions, invariants, gotchas, and git rul
   `~/Library/Application Support/QGIS/QGIS3/profiles/default/python/plugins/river_rem` →
   `<this folder>/river_rem`. Renaming or moving this folder breaks it (it did, 20-026 → 26-026;
   re-pointed 2026-12-15 with `ln -sfn`). Re-point it after any move.
-- **River surface (0.1.19):** OSM rivers only when the view has any, streams only when it has
-  none, never canals; each line's sampled profile is a running median (20 samples either side)
+- **River surface (0.1.20):** OSM rivers only when the view has any, streams only when it has
+  none, never canals, never a line tagged as a tunnel or culvert (it is sampled on the road
+  fill); each line's sampled profile is a running median (20 samples either side)
   so bank, wall or pit samples can't set it. Never a running minimum: one low stretch then sets
   the level for everything downstream (0.1.17 and 0.1.18 did this). Accepted tradeoff: a wall
   over the last 50 m of a line, or one about 250 m long on 1 m data, comes back as a local
   error. Each REM stores its exact min/max so the ramp's base stop never sits above 0 (December
-  2026 reviews, REM-03, REM-04 and REM-201; pinned by `tests/test_river_surface.py`).
+  2026 reviews, REM-03, REM-04, REM-201 and REM-203; pinned by `tests/test_river_surface.py`).
 - **Failure handling (0.1.18):** a 429, no network, or a 401/403 on any tier but USGS1m stops
   the dataset walk; dropped streams retry after 5 s and 15 s; a second click is refused while
   a run is in flight; the selected-line setting copies the layer to `manual_centerline.gpkg` on

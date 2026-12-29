@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Tests for which waterways set the river surface, and how (code review
-2026-12, REM-03, REM-201), and for the exact statistics written with each REM (REM-04).
+2026-12, REM-03, REM-201, REM-203), and for the exact statistics written with each REM (REM-04).
 
   * The Overpass query keeps rivers when the view has any, streams only when
-    it has none, and never canals.
+    it has none, never canals, and never a line mapped as a tunnel or culvert.
   * Each line's sampled profile is a running median, so a sample on a bank or
     canyon wall cannot raise the river surface, and a pit or a low stretch
     cannot lower it for the rest of the line.
@@ -110,8 +110,8 @@ class _Resp:
         return self._payload
 
 
-def _way(kind, lat):
-    return {"type": "way", "tags": {"waterway": kind},
+def _way(kind, lat, **tags):
+    return {"type": "way", "tags": dict(tags, waterway=kind),
             "geometry": [{"lat": lat, "lon": -110.70},
                          {"lat": lat, "lon": -110.60}]}
 
@@ -154,6 +154,31 @@ class RiverSurfaceTests(unittest.TestCase):
 
     def test_query_never_asks_for_canals(self):
         self.assertNotIn("canal", centerline.WATERWAY_REGEX)
+
+    def test_tunnels_and_culverts_are_skipped(self):
+        lats = self._overpass([_way("stream", 37.5),
+                               _way("stream", 37.6, tunnel="culvert"),
+                               _way("stream", 37.7, tunnel="yes"),
+                               _way("stream", 37.8, tunnel="no")])
+        self.assertEqual(lats, [37.5, 37.8])
+
+    def test_only_tunnels_falls_through_to_grass(self):
+        dem_path = os.path.join(self.tmp, "dem_utm.tif")
+        _write_dem(dem_path, _terrain())
+
+        def grass(dem, out_shp):
+            _write_lines(out_shp, [RIVER_ROW])
+            return out_shp
+
+        info = {}
+        reply = _Resp([_way("stream", 37.5, tunnel="culvert")])
+        with mock.patch.object(centerline.requests, "post",
+                               lambda *a, **k: reply), \
+                mock.patch.object(centerline, "grass_centerline", grass):
+            path = centerline.get_centerline(
+                (37.0, 38.0, -111.0, -110.0), dem_path, info=info)
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(info, {"source": "grass"})
 
     # --- profile along the line -------------------------------------------
 

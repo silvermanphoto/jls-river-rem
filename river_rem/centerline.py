@@ -122,7 +122,12 @@ def overpass_centerline(s, n, w, e, out_shp, status=None):
     for el in elements:
         if el.get("type") != "way":
             continue
-        kind = (el.get("tags") or {}).get("waterway")
+        tags = el.get("tags") or {}
+        if tags.get("tunnel", "no") != "no":
+            # A culvert or tunnel is sampled on top of the fill, not on the
+            # water; the open stream on both sides supplies the level (REM-203).
+            continue
+        kind = tags.get("waterway")
         if kind not in by_kind:
             continue
         geom = el.get("geometry")
