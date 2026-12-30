@@ -168,3 +168,5 @@ Rules:
    caught before commit on 2026-07-30). The repo is public; check `git status` strays first.
 
 > Open review findings: ~/.claude/overseer/reviews/2026-12/jls-river-rem.md. Read this when the task touches the code they cover, or when Joel asks what is open. Do not raise them otherwise. Delete this line once none are open.
+
+> Open findings from the Opus 5.6 deep review (December 2026): ~/.claude/overseer/reviews/2026-12-opus-5-6/jls-river-rem.md. Read this when the task touches the code they cover, or when Joel asks what is open. Do not raise them otherwise. Delete this line once none are open.
