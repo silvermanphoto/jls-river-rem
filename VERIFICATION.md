@@ -7,7 +7,9 @@ reach, **click** *Generate River REM*, and confirm the **expected** result — a
 REM layer loads **and** the message bar names the dataset/resolution/engine used.
 
 The result message bar line has the form:
-`Used <dataset> @ <res> m[ (DSM)] via <engine>`
+`Used <dataset> @ <res> m[ (DSM)] via <engine>, centerline: <source>`
+followed by any notes: streams not used, an incomplete OpenStreetMap reply, a river
+line that spans under half the view, partial elevation data, skipped datasets.
 
 ---
 

@@ -11,6 +11,8 @@
   * REM-13: the share of a USGS download that holds data is measured and a
     partial one is reported.
   * REM-16: without riverrem, make_rem leaves matplotlib alone.
+  * REM-202: a river line over less than half the view, an Overpass reply cut
+    short, and streams left out in favor of a river are named in the result.
 
 Everything is synthetic: no network, no QGIS window, no API key (QGIS names
 are replaced by the stand-ins in test_key_redaction). Run from the
@@ -316,6 +318,135 @@ class CenterlineSourceTests(unittest.TestCase):
         self.assertEqual(len(made), 1)
         self.assertEqual(len(self.processing_calls), 2)
         self.assertFalse(os.path.exists(made[0]))
+
+
+@unittest.skipUnless(HAVE_DEPS, "needs numpy, requests and GDAL")
+class RiverLineSpanTests(unittest.TestCase):
+    """REM-202: a whole run with made-up inputs, and the message it gives."""
+
+    BBOX = (37.0, 37.08, -111.0, -110.9)     # south, north, west, east
+    CREEK = ("stream", [(-111.0, 37.04), (-110.9, 37.04)])
+    RIVER_ACROSS = ("river", [(-111.01, 37.03), (-110.89, 37.05)])
+    RIVER_IN_CORNER = ("river", [(-110.92, 36.99), (-110.89, 37.015)])
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rem_span_")
+        stand_ins = {}
+        try:
+            import qgis.core  # noqa: F401
+        except ImportError:
+            stand_ins = _kr._qgis_stand_ins([], [])
+        self._modules = mock.patch.dict(sys.modules, stand_ins)
+        self._modules.start()
+        for name in ("river_rem.rem_task", "river_rem.centerline"):
+            sys.modules.pop(name, None)
+        from river_rem import rem_task
+        self.rem_task = rem_task
+        self.centerline = rem_task.centerline_mod
+
+    def tearDown(self):
+        self._modules.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _download(self, cand, bbox, api_key, dem_path, progress_cb=None):
+        s, n, w, e = self.BBOX
+        ds = gdal.GetDriverByName("GTiff").Create(dem_path, 100, 80, 1,
+                                                  gdal.GDT_Float32)
+        ds.SetGeoTransform((w, (e - w) / 100, 0, n, 0, -(n - s) / 80))
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(4326)
+        ds.SetProjection(srs.ExportToWkt())
+        ds.GetRasterBand(1).Fill(100.0)
+        ds = None
+
+    def _make_rem(self, dem, line, out_dir, progress_cb=None):
+        rem = os.path.join(out_dir, "dem_utm_REM.tif")
+        open(rem, "wb").close()
+        return {"rem_tif": rem, "engine": "native"}
+
+    def _message(self, ways, remark=None, manual=None):
+        payload = {"elements": [
+            {"type": "way", "tags": dict(tags[0] if tags else {},
+                                         waterway=kind),
+             "geometry": [{"lon": x, "lat": y} for x, y in pts]}
+            for kind, pts, *tags in ways]}
+        if remark:
+            payload["remark"] = remark
+        resp = mock.Mock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = payload
+        grass = os.path.join(self.tmp, "grass.shp")
+        open(grass, "w").close()
+        task = self.rem_task.RemTask(self.BBOX, _kr.KEY, self.tmp,
+                                     manual is not None, manual)
+        with mock.patch.object(self.centerline.requests, "post",
+                               lambda *a, **k: resp), \
+                mock.patch.object(self.centerline, "grass_centerline",
+                                  lambda dem, out: grass), \
+                mock.patch.object(self.rem_task.dem_selector, "download_dem",
+                                  self._download), \
+                mock.patch.object(self.rem_task.rem_engine, "utm_epsg_for",
+                                  lambda lon, lat: 32612), \
+                mock.patch.object(self.rem_task.rem_engine, "make_rem",
+                                  self._make_rem), \
+                mock.patch.object(self.rem_task, "QgsVectorLayer"):
+            self.assertTrue(task.run(), task.exc)
+        return task.success_message()
+
+    def test_river_in_a_corner_is_kept_and_reported(self):
+        msg, warn = self._message([self.CREEK, self.RIVER_IN_CORNER])
+        self.assertIn("the river line spans only 8% of the view", msg)
+        self.assertIn("heights far from it are unreliable", msg)
+        self.assertIn("measured from the river, not the mapped streams", msg)
+        self.assertTrue(warn)
+
+    def test_river_across_the_view_is_quiet(self):
+        msg, warn = self._message([self.RIVER_ACROSS])
+        self.assertNotIn("spans only", msg)
+        self.assertNotIn("incomplete", msg)
+        self.assertNotIn("streams", msg)
+        self.assertFalse(warn)
+
+    def test_streams_left_out_are_named_without_a_warning(self):
+        msg, warn = self._message([self.CREEK, self.RIVER_ACROSS])
+        self.assertIn("measured from the river, not the mapped streams", msg)
+        self.assertNotIn("spans only", msg)
+        self.assertFalse(warn)
+
+    def test_north_south_river_counts_by_height(self):
+        msg, warn = self._message(
+            [("river", [(-110.95, 37.09), (-110.95, 36.99)])])
+        self.assertNotIn("spans only", msg)
+        self.assertFalse(warn)
+
+    def test_remark_with_lines_says_the_reply_was_incomplete(self):
+        msg, warn = self._message([self.RIVER_ACROSS], remark="runtime error")
+        self.assertIn("incomplete", msg)
+        self.assertNotIn("spans only", msg)
+        self.assertTrue(warn)
+        msg, warn = self._message(
+            [("river", [(-111.0, 37.04), (-110.97, 37.04)])],
+            remark="runtime error")
+        self.assertIn("incomplete", msg)
+        self.assertIn("spans only 30% of the view", msg)
+        self.assertTrue(warn)
+
+    def test_remark_with_no_usable_line_is_a_failure(self):
+        msg, warn = self._message(
+            [self.CREEK + ({"tunnel": "culvert"},)], remark="runtime error")
+        self.assertIn("server stopped early", msg)
+        self.assertNotIn("incomplete", msg)
+        self.assertNotIn("spans only", msg)      # GRASS: not measured
+        self.assertTrue(warn)
+
+    def test_short_hand_drawn_line_is_reported(self):
+        line = os.path.join(self.tmp, "manual.shp")
+        self.centerline._write_lines_shapefile(
+            [[(-111.0, 37.04), (-110.98, 37.04)]], line)
+        msg, warn = self._message([], manual=line)
+        self.assertIn("your selected layer", msg)
+        self.assertIn("spans only 20% of the view", msg)
+        self.assertTrue(warn)
 
 
 @unittest.skipUnless(HAVE_DEPS, "needs numpy, requests and GDAL")

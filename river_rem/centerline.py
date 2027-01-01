@@ -49,6 +49,10 @@ WATERWAY_REGEX = "^(river|stream)$"
 # level" and mark the ground below it as under water (code review 2026-12,
 # REM-03).
 WATERWAY_PREFERENCE = ("river", "stream")
+# A river line that spans less than this share of the view is reported: it sets
+# the level for the whole picture, so heights far from it are unreliable
+# (December 2026 deep review, REM-202).
+SHORT_LINE_SHARE = 0.5
 
 # GRASS stream-extract accumulation threshold, in CELLS. Lower => more (smaller)
 # streams extracted. ~0.25 km2 of drainage scaled by pixel area is computed at
@@ -70,7 +74,9 @@ def overpass_centerline(s, n, w, e, out_shp, status=None):
             error, a body that is not JSON, or Overpass's own ``remark`` that
             it stopped early), ``status["failure"]`` gets a short reason, so
             a failure is not mistaken for "no waterways here" (December 2026
-            review, REM-09).
+            review, REM-09). When lines are returned, ``status["partial"]``
+            is set if Overpass stopped early, and ``status["streams_dropped"]``
+            if streams were left out in favor of a river (REM-202).
 
     Returns:
         The ``out_shp`` path on success, or ``None`` if Overpass returned no
@@ -145,8 +151,12 @@ def overpass_centerline(s, n, w, e, out_shp, status=None):
             break
 
     if not line_geoms:
-        return None
+        # A reply cut short that held nothing usable is a failure too.
+        return _fail("server stopped early") if payload.get("remark") else None
 
+    if status is not None:
+        status["partial"] = bool(payload.get("remark"))
+        status["streams_dropped"] = bool(by_kind["river"] and by_kind["stream"])
     return _write_lines_shapefile(line_geoms, out_shp, epsg=4326)
 
 
@@ -592,6 +602,37 @@ def _ensure_dem_crs(centerline_shp, dem_path, out_shp):
         return centerline_shp
 
 
+def _line_span(centerline_shp, dem_path):
+    """The share of the view the centerline spans, 0..1: clipped to the DEM's
+    extent, the larger of its width over the view's width and its height over
+    the view's height. ``None`` if it cannot be measured."""
+    try:
+        dem = gdal.Open(dem_path)
+        gt = dem.GetGeoTransform()
+        x0, x1 = gt[0], gt[0] + dem.RasterXSize * gt[1]
+        y0, y1 = gt[3] + dem.RasterYSize * gt[5], gt[3]
+        dem = None
+        rect = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+        src = ogr.Open(centerline_shp)
+        xs, ys = [], []
+        for feat in src.GetLayer(0):
+            geom = feat.GetGeometryRef()
+            if geom is None:
+                continue
+            for coords in _flatten_to_linestrings(geom):
+                for part in _clip_line_to_rect(coords, rect):
+                    xs.extend(x for x, _ in part)
+                    ys.extend(y for _, y in part)
+        src = None
+        if not xs:
+            return None
+        return max((max(xs) - min(xs)) / (rect[2] - rect[0]),
+                   (max(ys) - min(ys)) / (rect[3] - rect[1]))
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
@@ -609,7 +650,9 @@ def get_centerline(bbox4326, dem_utm_path, manual_layer=None, info=None):
         info: optional dict, filled with ``source`` ("manual", "osm" or
             "grass") and, when Overpass failed, ``overpass_failure`` (a short
             reason), so the result can say which centerline set the river
-            surface (December 2026 review, REM-09).
+            surface (December 2026 review, REM-09). Also ``partial`` and
+            ``streams_dropped`` from overpass_centerline, and ``span``, the
+            share of the view a manual or OSM line covers (REM-202).
 
     Returns:
         Path to a centerline shapefile (LineString geometry).
@@ -647,6 +690,8 @@ def get_centerline(bbox4326, dem_utm_path, manual_layer=None, info=None):
             status.setdefault("failure", "error")
         if raw is not None:
             info["source"] = "osm"
+            info["partial"] = status.get("partial", False)
+            info["streams_dropped"] = status.get("streams_dropped", False)
         elif status.get("failure"):
             info["overpass_failure"] = status["failure"]
 
@@ -676,7 +721,10 @@ def get_centerline(bbox4326, dem_utm_path, manual_layer=None, info=None):
     # Reproject into the DEM's CRS so native_rem's samples land on the grid.
     # (No-op when the provider already matched, e.g. GRASS.)
     demcrs_shp = os.path.join(out_dir, "centerline_demcrs.shp")
-    return _ensure_dem_crs(raw, dem_utm_path, demcrs_shp)
+    line = _ensure_dem_crs(raw, dem_utm_path, demcrs_shp)
+    if info.get("source") != "grass":   # GRASS gives points over the whole DEM
+        info["span"] = _line_span(line, dem_utm_path)
+    return line
 
 
 def _manual_layer_path(manual_layer):

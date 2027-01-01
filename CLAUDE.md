@@ -55,6 +55,11 @@ what the code can't tell you: locked decisions, invariants, gotchas, and git rul
   over the last 50 m of a line, or one about 250 m long on 1 m data, comes back as a local
   error. Each REM stores its exact min/max so the ramp's base stop never sits above 0 (December
   2026 reviews, REM-03, REM-04, REM-201 and REM-203; pinned by `tests/test_river_surface.py`).
+- **Which river, and how much of it (0.1.21):** when a river only clips the view, the button
+  still measures from the river and says so (Joel, 2026-12-30). The result message names streams
+  left out in favor of a river, and warns when Overpass stopped early or the line spans under
+  half the view (`centerline.SHORT_LINE_SHARE`; not measured for GRASS points). REM-202; pinned
+  by `RiverLineSpanTests` in `tests/test_failure_modes.py`.
 - **Failure handling (0.1.18):** a 429, no network, or a 401/403 on any tier but USGS1m stops
   the dataset walk; dropped streams retry after 5 s and 15 s; a second click is refused while
   a run is in flight; the selected-line setting copies the layer to `manual_centerline.gpkg` on

@@ -317,6 +317,10 @@ class RemTask(QgsTask):
                 # Which centerline set the river surface (REM-09).
                 "centerline": centerline_info.get("source"),
                 "overpass_failure": centerline_info.get("overpass_failure"),
+                # How far that line can be trusted (REM-202).
+                "centerline_partial": centerline_info.get("partial"),
+                "streams_dropped": centerline_info.get("streams_dropped"),
+                "centerline_span": centerline_info.get("span"),
             }
             return True
 
@@ -343,6 +347,17 @@ class RemTask(QgsTask):
             if source == "grass" and r.get("overpass_failure"):
                 msg += " (OpenStreetMap failed: %s)" % r["overpass_failure"]
                 warn = True
+        if r.get("streams_dropped"):
+            msg += " — measured from the river, not the mapped streams"
+        if r.get("centerline_partial"):
+            msg += (" — OpenStreetMap's reply was incomplete; part of the "
+                    "river may be missing")
+            warn = True
+        span = r.get("centerline_span")
+        if span is not None and span < centerline_mod.SHORT_LINE_SHARE:
+            msg += (" — the river line spans only %.0f%% of the view; heights "
+                    "far from it are unreliable" % (100.0 * span))
+            warn = True
         coverage = r.get("coverage")
         if coverage is not None and coverage < dem_selector.PARTIAL_COVERAGE_SHARE:
             msg += " — elevation data covers only %.0f%% of the view" % (
